@@ -8,6 +8,7 @@
 // tie it to the display, so uncapped play also wants --vsync=false.
 
 #include "linux_threads.h"
+#include "native/menu.h"
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
@@ -37,10 +38,16 @@ REXCVAR_DEFINE_BOOL(gtav_vehicle_30fps, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_timestep_nudge, false, "GTAV",
                     "Keep the frame timestep out of a narrow band around 1/60 s: there the vehicle handling "
                     "runs ~50% faster (#12). Off: the drive test showed the real 60 Hz pacing, not the timestep value, is the trigger");
-REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 120, "GTAV",
+REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 72, "GTAV",
                      "Frame rate in vehicles when gtav_vehicle_30fps is on: 30 = the game's own limiter (the Xbox). "
                      "Any rate the sleep limiter holds, away from ~60, drives like 30 (drive tests 11-21: 29-55 and "
-                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%): 120 keeps the speed on foot");
+                     "65-120 fps match; ~60 is ~50% faster, unlimited ~8%). 72: half a 144 Hz display");
+REXCVAR_DEFINE_INT32(gtav_vehicle_fps_low, 48, "GTAV",
+                     "Vehicles: the steady rate used while the game cannot hold gtav_vehicle_fps (never the "
+                     "~60 fps band where the handling runs ~50% fast)");
+REXCVAR_DEFINE_INT32(gtav_fps_catchup, 1, "GTAV",
+                     "Frame-rate limit: frames the game may run early to get back on schedule after a long one "
+                     "(keeps the display's queued frame; 0: none)");
 REXCVAR_DEFINE_BOOL(gtav_audio_unsync, true, "GTAV",
                     "Above 30 fps: stop the audio update waiting for the next 16 ms audio frame "
                     "(otherwise the game cannot exceed 62.5 fps)");
@@ -50,6 +57,9 @@ REXCVAR_DEFINE_BOOL(gtav_clock_carry, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_no_power_throttling, true, "GTAV",
                     "Windows: opt out of power throttling (EcoQoS / efficiency cores, ignored timer "
                     "resolution) while the window is hidden, minimized or in the background");
+REXCVAR_DEFINE_DOUBLE(gtav_lod_scale, 1.0, "GTAV",
+                      "World LOD / draw-distance scale (live, 0.5-2.0): writes TU27's OVERRIDE_LODSCALE_THIS_FRAME "
+                      "global (CLodScale at 0x83B4F650)");
 
 namespace {
 
@@ -64,6 +74,51 @@ void Store32(uint8_t* base, uint32_t addr, int32_t value) {
   uint8_t* p = base + addr;
   p[0] = uint8_t(uint32_t(value) >> 24), p[1] = uint8_t(value >> 16), p[2] = uint8_t(value >> 8);
   p[3] = uint8_t(value);
+}
+
+// TU27 CLodScale singleton (verified from GET_LODSCALE sub_82CF1510 and OVERRIDE_LODSCALE_THIS_FRAME sub_827DB5C0).
+constexpr uint32_t kLodScaleOverride = 0x83B4F650 + 0x0C;  // 0x83B4F65C: BE float override
+constexpr uint32_t kLodScaleFlags = 0x83B4F650 + 0x54;     // 0x83B4F6A4: bit 0x80 enables override for this frame
+constexpr uint32_t kLodScaleCurrent = 0x83B4F680;          // 0x83B4F680: BE float current world LOD scale
+
+// TU27 pause menu active/restarting flags (verified from IS_PAUSE_MENU_ACTIVE sub_82265E60 and sub_8223A798).
+constexpr uint32_t kPauseMenuActive = 0x839F64F1;
+constexpr uint32_t kPauseMenuExiting = 0x839F64DB;
+
+void StoreFloatBE(uint8_t* base, uint32_t addr, float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  Store32(base, addr, int32_t(bits));
+}
+
+float LoadFloatBE(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  float v = 0.0f;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
+void ApplyLodAndPauseState(uint8_t* base) {
+  static bool logged_active = false;
+  static float last_requested = 1.0f;
+  const float scale = float(std::clamp(REXCVAR_GET(gtav_lod_scale), 0.5, 2.0));
+  if (std::fabs(scale - 1.0f) > 0.001f) {
+    StoreFloatBE(base, kLodScaleOverride, scale);
+    base[kLodScaleFlags] |= 0x80;
+    if (!logged_active || std::fabs(scale - last_requested) > 0.01f) {
+      REXLOG_INFO("[gtav] lod scale override {:.2f}x (CLodScale current {:.2f})", scale,
+                  LoadFloatBE(base, kLodScaleCurrent));
+      logged_active = true;
+      last_requested = scale;
+    }
+  } else if (logged_active) {
+    REXLOG_INFO("[gtav] lod scale override cleared (game default)");
+    logged_active = false;
+    last_requested = 1.0f;
+  }
+  const bool paused = base[kPauseMenuActive] != 0 && base[kPauseMenuExiting] == 0;
+  gtav::native::menu::SetGamePaused(paused);
 }
 
 #ifdef _WIN32
@@ -128,6 +183,25 @@ void NudgeTimestep(uint8_t* base) {
   Store64(base, kTimerLastTicks, last + uint64_t(shift));
 }
 
+std::chrono::steady_clock::time_point g_work_start{};
+double g_work_ms[64] = {};
+uint32_t g_work_n = 0;
+bool g_vehicle_low = false;
+std::chrono::steady_clock::time_point g_low_since{};
+int32_t VehicleRate() {
+  const int32_t high = REXCVAR_GET(gtav_vehicle_fps), low = REXCVAR_GET(gtav_vehicle_fps_low);
+  if (high <= 0 || low <= 0 || low >= high) return high;
+  const uint32_t n = std::min<uint32_t>(g_work_n, 64);
+  if (n < 32) return g_vehicle_low ? low : high;
+  uint32_t over = 0, roomy = 0;
+  const double high_ms = 1000.0 / high;
+  for (uint32_t i = 0; i < n; i++) over += g_work_ms[i] > high_ms * 0.97, roomy += g_work_ms[i] < high_ms * 0.8;
+  const auto now = std::chrono::steady_clock::now();
+  if (!g_vehicle_low && over > n / 4) g_vehicle_low = true, g_low_since = now;
+  else if (g_vehicle_low && roomy > n * 9 / 10 && now - g_low_since > std::chrono::seconds(3)) g_vehicle_low = false;
+  return g_vehicle_low ? low : high;
+}
+
 // fwTimer::Update keeps eight clocks (GET_GAME_TIMER's among them), each {+0 time ms, +4 frame
 // count, +8 previous time, +12 step s, +16 step ms, +20 1/step}, and advances a clock's time by
 // -fctiwz(step * -1000.0f): the fraction of a millisecond is dropped every frame. At the 360's 30 fps
@@ -143,7 +217,9 @@ constexpr uint32_t kClockMinusMs = 0x8201CD20;  // float -1000.0, the factor the
 constexpr size_t kNumClocks = std::size(kClocks);
 uint32_t Load32(const uint8_t* base, uint32_t a) { uint32_t v; std::memcpy(&v, base + a, 4); return __builtin_bswap32(v); }
 float g_clock_carry[kNumClocks] = {};
-uint32_t g_carried_ms = 0;  // added to the game timer since the last LogClockRate line
+uint32_t g_carried_ms = 0;   // added to the game timer since the last LogClockRate line
+uint32_t g_clamped_dt = 0;   // frames hitting fwTimer's ~66.7 ms cap (real time dropped)
+float g_max_step_ms = 0.0f;
 
 struct ClockSnapshot {
   uint32_t time[kNumClocks], frames[kNumClocks];
@@ -162,15 +238,17 @@ void LogClockRate(const uint8_t* base) {
   static clock::time_point real_start;
   const uint32_t game = Load32(base, kClockBase - 9240);
   if (updates++ == 0) {
-    game_start = game, real_start = clock::now(), g_carried_ms = 0;
+    game_start = game, real_start = clock::now(), g_carried_ms = 0, g_clamped_dt = 0, g_max_step_ms = 0.0f;
     return;
   }
   if (updates < 3000) return;
   const double real_ms = std::chrono::duration<double, std::milli>(clock::now() - real_start).count();
-  REXLOG_INFO("[clock] game timer +{} ms in {:.0f} ms real over {} frames ({} ms carried)", game - game_start, real_ms,
-              updates - 1, g_carried_ms);
+  REXLOG_INFO("[clock] game timer +{} ms in {:.0f} ms real over {} frames ({} ms carried, {} clamped >=66ms, max step {:.1f} ms)",
+              game - game_start, real_ms, updates - 1, g_carried_ms, g_clamped_dt, g_max_step_ms);
   updates = 0;
   g_carried_ms = 0;
+  g_clamped_dt = 0;
+  g_max_step_ms = 0.0f;
 }
 void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
   static const bool factor_ok = [&] {  // the build this was read from
@@ -185,6 +263,10 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
     const uint32_t time = Load32(base, a);
     // The game's product in single precision, so the carry is exactly what fctiwz dropped.
     const float ms = -(LoadF32(base, a + 12) * -1000.0f);
+    if (a == kClockBase - 9240) {
+      if (ms > g_max_step_ms) g_max_step_ms = ms;
+      if (ms >= 66.0f) g_clamped_dt++;
+    }
     if (Load32(base, a + 4) != before.frames[i] + 1 || !(ms > 0.0f && ms < 1000.0f) ||
         time - before.time[i] != uint32_t(std::trunc(ms))) {
       g_clock_carry[i] = 0.0f;  // not advanced normally this frame (paused, reset): start over
@@ -203,10 +285,22 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 
 }  // namespace
 
+namespace gtav { void RadarZoomFrame(uint8_t* base); }  // radar_zoom_fix.cpp
+
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
   gtav::linux_threads::Note(gtav::linux_threads::kMain);
+  {  // (the frame's work: since the end of the last frame's wait)
+    const auto now = std::chrono::steady_clock::now();
+    if (g_work_start.time_since_epoch().count())
+      g_work_ms[g_work_n++ % 64] = std::chrono::duration<double, std::milli>(now - g_work_start).count();
+  }
+  struct WorkMark {
+    ~WorkMark() { g_work_start = std::chrono::steady_clock::now(); }
+  } work_mark;
   ApplyPowerThrottling();
+  ApplyLodAndPauseState(base);
+  gtav::RadarZoomFrame(base);
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
   if (REXCVAR_GET(gtav_vehicle_30fps)) {
     // The player's context comes from the game (pc_controls.cpp, also without keyboard/mouse).
@@ -214,7 +308,7 @@ REX_HOOK_RAW(sub_827B5878) {
     switch (rex::input::mnk::GetGameplayContext()) {
       case C::kCar: case C::kBike: case C::kBicycle: case C::kBoat: case C::kAircraft: case C::kSub:
         // (never 56-64: at ~60 fps the handling runs ~50% fast; see gtav_vehicle_fps)
-        limit = REXCVAR_GET(gtav_vehicle_fps);
+        limit = VehicleRate();
         if (limit <= 0 || (limit > 55 && limit < 65)) limit = 30;
         if (REXCVAR_GET(gtav_fps_limit) > 0 && REXCVAR_GET(gtav_fps_limit) < limit) limit = REXCVAR_GET(gtav_fps_limit);
         break;
@@ -235,7 +329,8 @@ REX_HOOK_RAW(sub_827B5878) {
   auto period = std::chrono::nanoseconds(1000000000 / limit);
   auto now = clock::now();
   if (next > now) std::this_thread::sleep_until(next);
-  next = std::max(next + period, now);  // no catch-up after a long frame
+  const auto behind = std::max(0, REXCVAR_GET(gtav_fps_catchup)) * period;
+  next = std::max(next + period, clock::now() - behind);
 }
 
 REX_EXTERN(__imp__sub_8352BEC8);

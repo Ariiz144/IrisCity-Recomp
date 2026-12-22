@@ -14,16 +14,43 @@ GTAV_SWAP16_TARGET inline void Swap16Bytes(uint8_t* out, const uint8_t* in, uint
   _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
                    _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in)), swap));
 }
-// 32-bit word swap of `bytes` (a multiple of 16), 32 bytes per step where AVX2 exists: the
-// constant blocks (up to 4 KB per shader per draw) went through Swap16Bytes 16 bytes at a time.
-__attribute__((target("avx2"))) inline void SwapWordsAvx2(uint8_t* out, const uint8_t* in, uint32_t bytes) {
-  const __m256i swap = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4,
-                                        11, 10, 9, 8, 15, 14, 13, 12);
+// 32-bit word or 16-bit half swap of `bytes` (a multiple of 16), 32 bytes per step where AVX2
+// exists: constant blocks (up to 4 KB per shader per draw) and index buffers (2- or 4-byte units)
+// previously went through Swap16Bytes 16 bytes at a time.
+__attribute__((target("avx2"))) inline void SwapUnitAvx2(uint8_t* out, const uint8_t* in, uint32_t bytes,
+                                                         uint32_t unit) {
+  const __m256i swap = unit == 4
+                           ? _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6,
+                                              5, 4, 11, 10, 9, 8, 15, 14, 13, 12)
+                           : _mm256_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4,
+                                              7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
   uint32_t i = 0;
   for (; i + 32 <= bytes; i += 32)
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
                         _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)), swap));
-  for (; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+  for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
+}
+__attribute__((target("avx2"))) inline void Swap16In32Avx2(uint8_t* data, uint32_t bytes) {
+  const __m256i swap = _mm256_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7,
+                                        4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+  uint32_t i = 0;
+  for (; i + 32 <= bytes; i += 32)
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i),
+                        _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)), swap));
+  const __m128i swap16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+  for (; i + 16 <= bytes; i += 16)
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i),
+                     _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), swap16));
+  for (; i + 4 <= bytes; i += 4) {
+    uint8_t a = data[i], b = data[i + 1];
+    data[i] = data[i + 2];
+    data[i + 1] = data[i + 3];
+    data[i + 2] = a;
+    data[i + 3] = b;
+  }
+}
+__attribute__((target("avx2"))) inline void SwapWordsAvx2(uint8_t* out, const uint8_t* in, uint32_t bytes) {
+  SwapUnitAvx2(out, in, bytes, 4);
 }
 #if defined(_WIN32)
 // Windows (clang-cl + lld-link): __builtin_cpu_supports needs compiler-rt's __cpu_model, which is
@@ -49,6 +76,38 @@ GTAV_SWAP16_TARGET inline void SwapWords(uint8_t* out, const uint8_t* in, uint32
   if (avx2) return SwapWordsAvx2(out, in, bytes);
   for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
+GTAV_SWAP16_TARGET inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  static const bool avx2 = GTAV_CPU_HAS_AVX2();
+  uint32_t i = 0;
+  if (avx2 && bytes >= 32) {
+    const uint32_t aligned = bytes & ~15u;
+    SwapUnitAvx2(out, in, aligned, unit);
+    i = aligned;
+  } else {
+    for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
+  }
+  for (; i + unit <= bytes; i += unit) {
+    uint8_t tmp[4];
+    for (uint32_t b = 0; b < unit; b++) tmp[b] = in[i + unit - 1 - b];
+    for (uint32_t b = 0; b < unit; b++) out[i + b] = tmp[b];
+  }
+}
+GTAV_SWAP16_TARGET inline void Swap16In32(uint8_t* data, uint32_t bytes) {
+  static const bool avx2 = GTAV_CPU_HAS_AVX2();
+  if (avx2 && bytes >= 32) return Swap16In32Avx2(data, bytes);
+  uint32_t i = 0;
+  const __m128i swap = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+  for (; i + 16 <= bytes; i += 16)
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i),
+                     _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), swap));
+  for (; i + 4 <= bytes; i += 4) {
+    uint8_t a = data[i], b = data[i + 1];
+    data[i] = data[i + 2];
+    data[i + 1] = data[i + 3];
+    data[i + 2] = a;
+    data[i + 3] = b;
+  }
+}
 }  // namespace gtav::native
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -59,7 +118,29 @@ inline void Swap16Bytes(uint8_t* out, const uint8_t* in, uint32_t unit) {
   vst1q_u8(out, unit == 4 ? vrev32q_u8(v) : vrev16q_u8(v));
 }
 inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
-  for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+  uint32_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    uint8x16_t v0 = vld1q_u8(in + i);
+    uint8x16_t v1 = vld1q_u8(in + i + 16);
+    vst1q_u8(out + i, vrev32q_u8(v0));
+    vst1q_u8(out + i + 16, vrev32q_u8(v1));
+  }
+  for (; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+}
+inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  uint32_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    uint8x16_t v0 = vld1q_u8(in + i);
+    uint8x16_t v1 = vld1q_u8(in + i + 16);
+    vst1q_u8(out + i, unit == 4 ? vrev32q_u8(v0) : vrev16q_u8(v0));
+    vst1q_u8(out + i + 16, unit == 4 ? vrev32q_u8(v1) : vrev16q_u8(v1));
+  }
+  for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
+  for (; i + unit <= bytes; i += unit) {
+    uint8_t tmp[4];
+    for (uint32_t b = 0; b < unit; b++) tmp[b] = in[i + unit - 1 - b];
+    for (uint32_t b = 0; b < unit; b++) out[i + b] = tmp[b];
+  }
 }
 }  // namespace gtav::native
 #else
@@ -71,6 +152,15 @@ inline void Swap16Bytes(uint8_t* out, const uint8_t* in, uint32_t unit) {
 }
 inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
   for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+}
+inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  uint32_t i = 0;
+  for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
+  for (; i + unit <= bytes; i += unit) {
+    uint8_t tmp[4];
+    for (uint32_t b = 0; b < unit; b++) tmp[b] = in[i + unit - 1 - b];
+    for (uint32_t b = 0; b < unit; b++) out[i + b] = tmp[b];
+  }
 }
 }  // namespace gtav::native
 #endif

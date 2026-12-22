@@ -42,5 +42,8 @@ struct ShaderStats {
 ShaderStats GetShaderStats();
 // Renderer: a draw needed this shader and had no SPIR-V.
 void NoteMissingAtDraw(const std::string& name);
+// Scan shader_cache/*.bin and enqueue every shader missing a .spv in the SPIR-V dir.
+// Returns the number of shaders newly queued.
+uint32_t PrecompileCachedShaders();
 
 }  // namespace gtav::native

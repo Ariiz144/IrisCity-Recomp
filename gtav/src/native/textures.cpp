@@ -4,6 +4,7 @@
 // contiguous runs, and every mip is endian-swapped per the fetch constant.
 
 #include "textures.h"
+#include "byteswap_simd.h"
 
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -128,19 +129,20 @@ bool GetHostFormat(xenos::TextureFormat format, HostFormat* out) {
 void SwapEndian(uint8_t* data, uint32_t size, xenos::Endian endian) {
   switch (endian) {
     case xenos::Endian::k8in16:
-      for (uint32_t i = 0; i + 2 <= size; i += 2) std::swap(data[i], data[i + 1]);
+      SwapBytesUnit(data, data, size, 2);
       break;
     case xenos::Endian::k8in32:
-      for (uint32_t i = 0; i + 4 <= size; i += 4) {
-        std::swap(data[i], data[i + 3]);
-        std::swap(data[i + 1], data[i + 2]);
-      }
+      SwapBytesUnit(data, data, size, 4);
       break;
     case xenos::Endian::k16in32:
+#if defined(__x86_64__) || defined(_M_X64)
+      Swap16In32(data, size);
+#else
       for (uint32_t i = 0; i + 4 <= size; i += 4) {
         std::swap(data[i], data[i + 2]);
         std::swap(data[i + 1], data[i + 3]);
       }
+#endif
       break;
     default:
       break;
@@ -495,9 +497,11 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
   out->format = host.format;
   out->width = ((width + bw - 1) / bw) * bw;
   out->height = ((height + bh - 1) / bh) * bh;
+  out->depth = 1;
+  out->volume = false;
   out->mip_count = mip_count;
   out->data.clear();
-  std::vector<uint8_t> row, converted;
+  thread_local std::vector<uint8_t> row;
   for (uint32_t m = 0; m < mip_count; m++) {
     uint32_t ox = 0, oy = 0;
     // Mip 0 goes through GetMipLocation too: textures <= 16 texels store their base level packed
@@ -523,13 +527,15 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
     out->data.resize(mip.offset + size_t(cols) * host_bpb * rows);
     const uint32_t row_bytes = cols * bpb;
     const uint32_t run_blocks = std::clamp(16u >> bpb_log2, 1u, 8u);
-    row.resize(row_bytes);
-    converted.resize(size_t(cols) * host_bpb);
+    const bool direct = host.convert == Convert::kNone;
+    if (!direct) row.resize(row_bytes);
     for (uint32_t by = 0; by < rows; by++) {
+      uint8_t* dst = out->data.data() + mip.offset + size_t(by) * cols * host_bpb;
+      uint8_t* target = direct ? dst : row.data();
       if (!info.is_tiled) {
         uint32_t off = ((by + oy) * pitch_blocks + ox) * bpb;
-        if (off + row_bytes <= src_size) std::memcpy(row.data(), guest + off, row_bytes);
-        else std::memset(row.data(), 0, row_bytes);
+        if (off + row_bytes <= src_size) std::memcpy(target, guest + off, row_bytes);
+        else std::memset(target, 0, row_bytes);
       } else {
         // Within a row, runs of run_blocks aligned blocks map to contiguous tiled offsets.
         for (uint32_t bx = 0; bx < cols;) {
@@ -538,18 +544,13 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
           uint32_t off = uint32_t(rex::graphics::texture_util::GetTiledOffset2D(int32_t(x), int32_t(by + oy),
                                                                                 pitch_blocks, bpb_log2));
           uint32_t bytes = run * bpb;
-          if (off + bytes <= src_size) std::memcpy(row.data() + size_t(bx) * bpb, guest + off, bytes);
-          else std::memset(row.data() + size_t(bx) * bpb, 0, bytes);
+          if (off + bytes <= src_size) std::memcpy(target + size_t(bx) * bpb, guest + off, bytes);
+          else std::memset(target + size_t(bx) * bpb, 0, bytes);
           bx += run;
         }
       }
-      SwapEndian(row.data(), row_bytes, info.endianness);
-      uint8_t* dst = out->data.data() + mip.offset + size_t(by) * cols * host_bpb;
-      if (host.convert == Convert::kNone) {
-        std::memcpy(dst, row.data(), row_bytes);
-      } else {
-        ConvertRow(host.convert, row.data(), dst, cols);
-      }
+      SwapEndian(target, row_bytes, info.endianness);
+      if (!direct) ConvertRow(host.convert, row.data(), dst, cols);
     }
   }
   out->swizzle = Swizzle(info.format, fetch.swizzle);

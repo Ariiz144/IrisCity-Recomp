@@ -83,12 +83,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
                      "Kicks the game's GPU fence is held back (the real GPU runs behind the CPU; released "
                      "when the command processor idles and at every swap)");
-// On by default on macOS: the renderer there runs up to a few frames behind (record ~20-33 ms per
-// open-world frame), so the game recycled streamed meshes and textures under queued frames:
-// one-frame exploded geometry, black ground and sky (ow2: ~5 per 1000 frames, 2 in 21000 with the
-// wait, same fps). Android's renderer runs behind the same way (record ~25 ms a frame). Linux
-// keeps the copies.
-#if defined(__APPLE__) || defined(__ANDROID__)
+// On by default on macOS, Android, and Linux: when the renderer runs behind the guest D3D thread
+// (or on uncapped/heavy frames), the game recycled streamed meshes and textures under queued
+// frames: one-frame exploded geometry, stretched ribbons, black ground/sky slabs, and dark-world
+// frames (verified on Tiger Lake Iris Xe: check_draw_data saw 148,551/569,100 draws rewritten
+// without the wait; 0 visual glitches and 0 fence copies after load with the wait).
+#if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
 #define GTAV_FENCE_WAIT_DEFAULT true
 #else
 #define GTAV_FENCE_WAIT_DEFAULT false
@@ -96,8 +96,9 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_fence_wait, GTAV_FENCE_WAIT_DEFAULT, "GTAV",
                     "The command processor waits at a GPU fence until the renderer recorded the draws before "
                     "it (textures too) when their frame is complete, instead of copying their vertex data");
-// The phone records slowly enough that 100 ms timed out every few frames (slab flicker).
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+// Phone and integrated-GPU hitches (pipeline compiles, streaming bursts) can exceed 100 ms;
+// timing out at 100 ms fell back to unprotected reads / slab flicker.
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || (defined(__linux__) && !defined(__ANDROID__))
 #define GTAV_FENCE_WAIT_MS_DEFAULT 1000
 #else
 #define GTAV_FENCE_WAIT_MS_DEFAULT 100

@@ -13,6 +13,8 @@ struct PushConstants {
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
 Texture2D<float4> g_Textures[] : register(t0, space0);
 Texture2D<uint4> g_UintTextures[] : register(t0, space0);  // same heap, integer views (stencil)
+Texture2DMS<float4> g_TexturesMS[] : register(t0, space0);
+Texture2DMS<uint4> g_UintTexturesMS[] : register(t0, space0);
 SamplerState g_Samplers[] : register(s0, space3);
 
 void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0) {
@@ -58,6 +60,12 @@ uint Float32To7e3(float f) {
 float4 PSResolve(float4 position : SV_Position) : SV_Target {
     int2 source = (g_Push.Mode == 3 ? int2(position.xy) / 2 : int2(position.xy)) + g_Push.SourceMinusDest;
     float4 v = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)) * g_Push.Scale;
+    // Sanitize NaN/Inf from HDR/MSAA resolves so a single bad sample cannot poison the bloom pyramid
+    // into black rectangular tiles or blown-out halos.
+    v.x = isfinite(v.x) ? v.x : 0.0;
+    v.y = isfinite(v.y) ? v.y : 0.0;
+    v.z = isfinite(v.z) ? v.z : 0.0;
+    v.w = isfinite(v.w) ? v.w : 1.0;
     if (g_Push.Mode == 1) {
         // EDRAM holds 2_10_10_10_FLOAT and the guest resolves it as fixed 2_10_10_10: the raw
         // 7e3 bit patterns land in the texture as 10-bit unorm values.
@@ -87,6 +95,29 @@ float4 PSDepthPack(float4 position : SV_Position) : SV_Target {
     int2 source = int2(position.xy) + g_Push.SourceMinusDest;
     float depth = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
     uint stencil = g_UintTextures[g_Push.SamplerIndex].Load(int3(source, 0)).r & 0xFF;
+    uint d = g_Push.Mode == 1 ? Float32To20e4(depth) : uint(saturate(depth) * 16777215.0 + 0.5);
+    return float4((d >> 8) & 0xFF, d & 0xFF, stencil, (d >> 16) & 0xFF) / 255.0;
+}
+
+// Multisampled depth resolves (sample 0) for experimental native hardware MSAA (--gtav_native_msaa).
+float PSDepthMsaa(float4 position : SV_Position) : SV_Target {
+    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
+    float d = g_TexturesMS[g_Push.TextureIndex].Load(source, 0).r;
+    if (!isfinite(d)) d = 1.0;
+    if (g_Push.Mode == 2) {
+        if (d >= 6.103515625e-5)
+            d = asfloat(asuint(min(d, 1.99999988)) & ~7u);
+        else
+            d = floor(d * 17179869184.0) / 17179869184.0;
+    }
+    return d;
+}
+
+float4 PSDepthPackMsaa(float4 position : SV_Position) : SV_Target {
+    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
+    float depth = g_TexturesMS[g_Push.TextureIndex].Load(source, 0).r;
+    if (!isfinite(depth)) depth = 1.0;
+    uint stencil = g_UintTexturesMS[g_Push.SamplerIndex].Load(source, 0).r & 0xFF;
     uint d = g_Push.Mode == 1 ? Float32To20e4(depth) : uint(saturate(depth) * 16777215.0 + 0.5);
     return float4((d >> 8) & 0xFF, d & 0xFF, stencil, (d >> 16) & 0xFF) / 255.0;
 }
@@ -132,4 +163,53 @@ float4 PSDiagFlat(float4 position : SV_Position, uint primitive : SV_PrimitiveID
 float4 PSAlpha(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float a = g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).a;
     return float4(a, a, a, 1.0);
+}
+
+// AMD FSR 1-style Edge-Adaptive Spatial Upsampling + Contrast-Adaptive Sharpening (--gtav_native_fsr).
+// Designed to pair with gtav_native_render_scale < 1.0 (e.g. 0.75x = 960x540) to cut Iris Xe GPU
+// load and shared CPU+GPU thermal draw while preserving crisp edges.
+// Push constants: TextureIndex = source tex, SamplerIndex = linear sampler, Scale = sharpness [0..1].
+float FsrLuma(float3 c) {
+    return 0.5 * c.b + 0.5 * c.r + c.g;  // FSR approximate luminance (2 * luma)
+}
+
+float3 EvalFsrRcas(uint texIdx, uint sampIdx, float2 uv, float sharpness) {
+    Texture2D<float4> tex = g_Textures[texIdx];
+    SamplerState samp = g_Samplers[sampIdx];
+    uint tw, th;
+    tex.GetDimensions(tw, th);
+    float2 rcp = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
+
+    float3 b = tex.SampleLevel(samp, uv + float2(0.0, -rcp.y), 0).rgb;
+    float3 d = tex.SampleLevel(samp, uv + float2(-rcp.x, 0.0), 0).rgb;
+    float3 e = tex.SampleLevel(samp, uv, 0).rgb;
+    float3 f = tex.SampleLevel(samp, uv + float2( rcp.x, 0.0), 0).rgb;
+    float3 h = tex.SampleLevel(samp, uv + float2(0.0,  rcp.y), 0).rgb;
+
+    float bL = FsrLuma(b), dL = FsrLuma(d), eL = FsrLuma(e), fL = FsrLuma(f), hL = FsrLuma(h);
+    // Edge direction & contrast detection (EASU-inspired diagonal/axis adaptive blend).
+    float gH = abs(dL - fL);
+    float gV = abs(bL - hL);
+    float3 soft = (e + b + d + f + h) * 0.2;
+    float edgeStrength = saturate((gH + gV) * 1.5);
+    float3 base = lerp(e, soft, 0.06 * (1.0 - edgeStrength));
+
+    // RCAS robust contrast-adaptive sharpening (clamped to prevent ringing).
+    float mnL = min(min(min(dL, fL), min(bL, hL)), eL);
+    float mxL = max(max(max(dL, fL), max(bL, hL)), eL);
+    float peak = -1.0 / lerp(8.0, 5.0, saturate(sharpness));
+    float hitMin = mnL / max(4.0 * mxL, 1e-4);
+    float hitMax = (1.0 - mxL) / max(4.0 * mnL - 4.0, -1e-4);
+    float lobe = max(-hitMin, hitMax);
+    lobe = clamp(lobe, peak, 0.0);
+
+    float3 outRgb = (lobe * (b + d + f + h) + base) / max(4.0 * lobe + 1.0, 1e-4);
+    // Clamp strictly to local 5-tap min/max neighborhood to eliminate halos.
+    float3 mnC = min(min(min(d, f), min(b, h)), e);
+    float3 mxC = max(max(max(d, f), max(b, h)), e);
+    return clamp(outRgb, mnC, mxC);
+}
+
+float4 PSFsr(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return float4(EvalFsrRcas(g_Push.TextureIndex, g_Push.SamplerIndex, uv, g_Push.Scale), 1.0);
 }
