@@ -38,8 +38,9 @@ else()
         src/main_linux.cpp
         src/install.cpp
         src/sources.cpp)
+    find_package(Threads REQUIRED)
     target_link_options(gtav_launcher PRIVATE -static-libstdc++ -static-libgcc)
-    target_link_libraries(gtav_launcher PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(gtav_launcher PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
     # The setup window: GTK 3 headers only (types and enums); the library is dlopen'ed at run time,
     # so the launcher still starts without GTK (terminal setup).
     find_package(PkgConfig QUIET)

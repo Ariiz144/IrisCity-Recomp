@@ -60,6 +60,8 @@ void FenceCopiesRecorded(uint64_t frame);
 
 // Render thread: draws [0, count) of the frame being recorded have read their guest data.
 void DrawsRecorded(uint32_t count);
+// Render thread: Renderer::Init() failed permanently; stop queuing fence copies and unblock waiters.
+void OnRendererFailed();
 // Command processor thread: releases the GPU fence values held back (before its swap).
 void FenceFlush();
 

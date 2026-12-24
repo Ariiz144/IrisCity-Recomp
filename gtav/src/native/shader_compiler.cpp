@@ -37,19 +37,22 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#if defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sched.h>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 #ifdef __ANDROID__
 // The phone translates its shaders itself, like the desktop: XenosRecomp and dxc come in the APK's
 // native library folder (the only place an app may execute files from), plus the Adreno fixes the
 // PC's Build for Android used to apply (uniform-buffer constants, no 64-bit integers).
 #include <dlfcn.h>
-#include <fcntl.h>
-#include <cerrno>
-#include <iterator>
-#include <spawn.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include "adreno_shader_fix.h"
-extern char** environ;
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -143,7 +146,10 @@ bool Run(const std::vector<std::string>& args) {
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                       nullptr, nullptr, &si, &pi))
     return false;
-  WaitForSingleObject(pi.hProcess, 120000);
+  if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_TIMEOUT) {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+  }
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hThread);
@@ -152,14 +158,17 @@ bool Run(const std::vector<std::string>& args) {
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
   (void)args;
   return false;
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(__linux__)
+  if (args.empty()) return false;
   std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
   for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
   argv.push_back(nullptr);
   posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
+  if (posix_spawn_file_actions_init(&fa) != 0) return false;
   posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_adddup2(&fa, 1, 2);
+#ifdef __ANDROID__
   // The tools' shared libraries (libdxcompiler.so) are next to them, in the APK's library folder.
   std::vector<std::string> env_s;
   for (char** e = environ; *e; ++e)
@@ -168,19 +177,54 @@ bool Run(const std::vector<std::string>& args) {
   std::vector<char*> envp;
   for (std::string& e : env_s) envp.push_back(e.data());
   envp.push_back(nullptr);
+  char* const* child_env = envp.data();
+#else
+  char* const* child_env = environ;
+#endif
   pid_t pid = -1;
-  int err = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), envp.data());
+  int err = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), child_env);
   posix_spawn_file_actions_destroy(&fa);
   if (err != 0) return false;
   setpriority(PRIO_PROCESS, id_t(pid), 5);  // below the game's threads
+#if !defined(__ANDROID__)
+  if (const char* cpus = gtav::linux_threads::BackgroundCpuList(); cpus && *cpus) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const char* p = cpus;
+    bool any = false;
+    while (*p) {
+      char* end = nullptr;
+      long a = std::strtol(p, &end, 10);
+      if (end == p) break;
+      long b = a;
+      p = end;
+      if (*p == '-') {
+        b = std::strtol(p + 1, &end, 10);
+        if (end != p + 1) p = end;
+      }
+      for (long c = std::max(0L, a); c <= std::min(long(CPU_SETSIZE - 1), b); ++c) {
+        CPU_SET(int(c), &set);
+        any = true;
+      }
+      if (*p == ',') ++p;
+    }
+    if (any) sched_setaffinity(pid, sizeof(set), &set);
+  }
+#endif
   int st = 0;
   while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
   }
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 #else
-  std::string cmd = "nice -n 5 ";  // below the game's threads, like BELOW_NORMAL on Windows
-  if (const char* cpus = gtav::linux_threads::BackgroundCpuList(); cpus && *cpus) cmd += std::string("taskset -c ") + cpus + " ";
-  for (const auto& a : args) cmd += "'" + a + "' ";
+  std::string cmd = "nice -n 5 ";
+  for (const auto& a : args) {
+    cmd += '\'';
+    for (char c : a) {
+      if (c == '\'') cmd += "'\\''";
+      else cmd += c;
+    }
+    cmd += "' ";
+  }
   cmd += ">/dev/null 2>&1";
   return std::system(cmd.c_str()) == 0;
 #endif
@@ -188,23 +232,32 @@ bool Run(const std::vector<std::string>& args) {
 
 // The sun passes' constant arrays (constant_array_fix.h) and forward-only switch loops
 // (loop_flatten.h), fixed in the HLSL file before DXC.
-void PreprocessHlslInFile(const fs::path& hlsl, const std::string& name) {
+bool PreprocessHlslInFile(const fs::path& hlsl, const std::string& name, std::string* out_text) {
   std::ifstream in(hlsl);
+  if (!in) return false;
   std::stringstream ss;
   ss << in.rdbuf();
-  in.close();
   std::string text = ss.str();
   const bool widened = gtav::native::WidenConstantArrays(text);
   const bool flattened = gtav::native::FlattenForwardSwitchLoop(text);
-  if (!widened && !flattened) return;
-  std::ofstream(hlsl, std::ios::trunc) << text;
-  if (widened) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
-  if (flattened) REXLOG_INFO("[native] shader {}: forward switch loop flattened", name);
+  if (widened || flattened) {
+    std::ofstream out(hlsl, std::ios::trunc);
+    if (!out || !(out << text)) return false;
+    if (widened) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
+    if (flattened) REXLOG_INFO("[native] shader {}: forward switch loop flattened", name);
+  }
+  if (out_text) *out_text = std::move(text);
+  return true;
 }
 
 // HLSL -> <spirv>/<name>.spv with the same DXC arguments as the offline census.
-bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
-  PreprocessHlslInFile(hlsl, name);
+bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel, const std::string* preloaded = nullptr) {
+  std::string hlsl_text;
+  const std::string* src_text = preloaded;
+  if (!src_text) {
+    if (!PreprocessHlslInFile(hlsl, name, &hlsl_text)) return false;
+    src_text = &hlsl_text;
+  }
   const fs::path spirv = SpirvDirPath();
   const fs::path tmp = spirv / (name + ".spv.tmp"), out = spirv / (name + ".spv");
   const fs::path dxc = DxcPath();
@@ -217,26 +270,37 @@ bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
 #ifdef __ANDROID__
   {
     // No shaderInt64 on Adreno (Vulkan 1.1): 64-bit integers -> uvec2.
-    std::ifstream f(tmp, std::ios::binary);
-    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::error_code rm_ec;
+    std::ifstream f(tmp, std::ios::binary | std::ios::ate);
+    const std::streamoff fsz = f ? f.tellg() : -1;
+    if (fsz <= 0 || (fsz % 4) != 0) {
+      fs::remove(tmp, rm_ec);
+      return false;
+    }
+    f.seekg(0);
+    std::vector<uint32_t> words(size_t(fsz) / 4);
+    if (!f.read(reinterpret_cast<char*>(words.data()), fsz)) {
+      fs::remove(tmp, rm_ec);
+      return false;
+    }
     f.close();
-    std::vector<uint32_t> words(bytes.size() / 4);
-    if (!words.empty()) std::memcpy(words.data(), bytes.data(), words.size() * 4);
     std::string err;
     if (words.empty() || !gtav::adreno::LowerInt64(words, &err)) {
       REXLOG_WARN("[native] shader {}: lower_int64: {}", name, err);
+      fs::remove(tmp, rm_ec);
       return false;
     }
-    std::ofstream(tmp, std::ios::binary | std::ios::trunc)
-        .write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
+    std::ofstream of(tmp, std::ios::binary | std::ios::trunc);
+    if (!of || !of.write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4))) {
+      fs::remove(tmp, rm_ec);
+      return false;
+    }
   }
 #endif
   // Vertex shaders with computed-index fetches need the raw streams (see Backend::Shader).
-  if (!pixel) {
-    std::ifstream f(hlsl);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    if (ss.str().find("= vfetchIndirect(") != std::string::npos) std::ofstream(spirv / (name + ".indirect"));
+  if (!pixel && src_text->find("= vfetchIndirect(") != std::string::npos) {
+    std::ofstream ind(spirv / (name + ".indirect"));
+    if (!ind) return false;
   }
   std::error_code ec;
   fs::rename(tmp, out, ec);  // the marker exists before the backend can see the .spv
@@ -277,14 +341,11 @@ bool VariantsOnDisk(const std::string& name) {
   return true;
 }
 
-bool CompileVariants(const std::string& name, const fs::path& hlsl) {
+bool CompileVariants(const std::string& name, const std::string& base_text) {
   bool ok = true;
   for (const Variant& v : kVariants) {
     if (name != v.shader) continue;
-    std::ifstream f(hlsl);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    std::string text = ss.str();
+    std::string text = base_text;
     size_t at = text.find(v.find);
     if (at == std::string::npos || text.find(v.find, at + 1) != std::string::npos) {
       REXLOG_WARN("[native] shader variant {}{}: the line to replace was not found exactly once", name, v.suffix);
@@ -302,7 +363,12 @@ bool CompileVariants(const std::string& name, const fs::path& hlsl) {
       text.replace(at2, std::strlen(v.find2), v.replace2);
     }
     const fs::path out = CacheDir() / (name + v.suffix + ".hlsl");
-    std::ofstream(out) << text;
+    std::ofstream of(out, std::ios::trunc);
+    if (!of || !(of << text)) {
+      ok = false;
+      continue;
+    }
+    of.close();
     ok = CompileHlsl(out, name + v.suffix, name.rfind("ps_", 0) == 0) && ok;
   }
   return ok;
@@ -312,26 +378,27 @@ bool Compile(const std::string& name) {
   const fs::path cache = CacheDir();
   const bool pixel = name.rfind("ps_", 0) == 0;
   const fs::path bin = cache / (name + ".bin"), hlsl = cache / (name + ".hlsl");
+  std::error_code ec;
   if (!Run({XenosRecompPath().string(), bin.string(), hlsl.string(), ShaderCommonPath().string()}) ||
-      !fs::exists(hlsl))
+      !fs::exists(hlsl, ec))
     return false;
+  std::string text;
+  if (!PreprocessHlslInFile(hlsl, name, &text)) return false;
 #ifdef __ANDROID__
   {
     // Every shader's constants from uniform buffers (the Adreno path, as the PC pack made them).
-    std::ifstream f(hlsl, std::ios::binary);
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    f.close();
     std::string err;
     if (!gtav::adreno::UboConstants(text, &err)) {
       REXLOG_WARN("[native] shader {}: ubo constants: {}", name, err);
       return false;
     }
-    std::ofstream(hlsl, std::ios::binary | std::ios::trunc) << text;
+    std::ofstream of(hlsl, std::ios::binary | std::ios::trunc);
+    if (!of || !(of << text)) return false;
   }
 #endif
   // Variants first: the backend retries every missing shader once the base .spv appears.
-  if (!CompileVariants(name, hlsl)) return false;
-  return CompileHlsl(hlsl, name, pixel);
+  if (!CompileVariants(name, text)) return false;
+  return CompileHlsl(hlsl, name, pixel, &text);
 }
 
 void Worker() {
@@ -450,6 +517,11 @@ void PrepareSpirvDir() {
 
 static void IntakeWorker() {
   PrepareSpirvDir();
+  std::error_code ec;
+  const fs::path spirv_dir = SpirvDirPath();
+  const fs::path cache_dir = CacheDir();
+  fs::create_directories(spirv_dir, ec);
+  fs::create_directories(cache_dir, ec);
   for (;;) {
     Intake item;
     {
@@ -458,10 +530,8 @@ static void IntakeWorker() {
       item = std::move(g_intake.front());
       g_intake.pop_front();
     }
-    std::error_code ec;
-    // A fresh install starts with an empty (or no) SPIR-V dir: every shader is compiled here.
-    fs::create_directories(SpirvDirPath(), ec);
-    if (fs::exists(SpirvDirPath() / (item.name + ".spv"), ec) && VariantsOnDisk(item.name)) {
+    std::error_code item_ec;
+    if (fs::exists(spirv_dir / (item.name + ".spv"), item_ec) && VariantsOnDisk(item.name)) {
       {
         std::lock_guard lock(g_mutex);
         g_present.insert(item.name);
@@ -470,20 +540,22 @@ static void IntakeWorker() {
       g_done_cv.notify_all();
       continue;
     }
-    fs::create_directories(CacheDir(), ec);
-    fs::path bin = CacheDir() / (item.name + ".bin");
-    if (!fs::exists(bin, ec)) {
-      if (FILE* f = std::fopen(bin.string().c_str(), "wb")) {
-        std::fwrite(item.container.data(), 1, item.container.size(), f);
-        std::fclose(f);
+    const fs::path bin = cache_dir / (item.name + ".bin");
+    const fs::path bin_tmp = cache_dir / (item.name + ".bin.tmp");
+    if (!fs::exists(bin, item_ec)) {
+      bool wrote = false;
+      if (FILE* f = std::fopen(bin_tmp.string().c_str(), "wb")) {
+        wrote = std::fwrite(item.container.data(), 1, item.container.size(), f) == item.container.size();
+        wrote = (std::fclose(f) == 0) && wrote;
       }
+      if (wrote) fs::rename(bin_tmp, bin, item_ec);
+      else fs::remove(bin_tmp, item_ec);
     }
     if (REXCVAR_GET(gtav_native_compile)) {
       Enqueue(item.name);
     } else {
       {
         std::lock_guard lock(g_mutex);
-        g_failed_names.insert(item.name);  // saved for later, nothing to wait for
         g_pending.fetch_sub(1, std::memory_order_relaxed);
       }
       g_done_cv.notify_all();
@@ -508,19 +580,21 @@ void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool 
 
 uint32_t PrecompileCachedShaders() {
   if (!REXCVAR_GET(gtav_native_compile)) return 0;
+  PrepareSpirvDir();
   std::error_code ec;
   const fs::path cache = CacheDir();
   if (!fs::is_directory(cache, ec)) return 0;
   const fs::path spirv = SpirvDirPath();
   fs::create_directories(spirv, ec);
   uint32_t queued = 0;
-  for (const auto& entry : fs::directory_iterator(cache, ec)) {
-    if (ec || !entry.is_regular_file()) continue;
-    const fs::path p = entry.path();
+  for (fs::directory_iterator it(cache, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code f_ec;
+    if (!it->is_regular_file(f_ec) || f_ec) continue;
+    const fs::path p = it->path();
     if (p.extension() != ".bin") continue;
     const std::string name = p.stem().string();
     if (name.rfind("ps_", 0) != 0 && name.rfind("vs_", 0) != 0) continue;
-    if (fs::exists(spirv / (name + ".spv"), ec) && VariantsOnDisk(name)) continue;
+    if (fs::exists(spirv / (name + ".spv"), f_ec) && VariantsOnDisk(name)) continue;
     {
       std::lock_guard lock(g_mutex);
       if (!g_seen.insert(name).second) continue;

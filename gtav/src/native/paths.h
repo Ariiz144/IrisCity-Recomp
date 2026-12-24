@@ -47,7 +47,7 @@ inline std::filesystem::path ExeDir() {
 #else
   std::error_code ec;
   auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-  return ec ? std::filesystem::current_path() : exe.parent_path();
+  return ec ? std::filesystem::current_path(ec) : exe.parent_path();
 #endif
 }
 

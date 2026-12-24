@@ -280,25 +280,42 @@ void Load() {
   std::ifstream in(IniPath());
   std::string line;
   while (in && std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == '#') continue;
     const size_t eq = line.find('=');
     if (eq == std::string::npos) continue;
     const std::string name = line.substr(0, eq), value = line.substr(eq + 1);
     if (name.rfind("key.", 0) == 0) {
+      const size_t dot2 = name.find('.', 4);
+      if (dot2 == std::string::npos) continue;
+      char* end = nullptr;
+      long tbl = std::strtol(name.c_str() + 4, &end, 10);
+      if (end != name.c_str() + dot2) continue;
+      const std::string_view id(name.data() + dot2 + 1, name.size() - dot2 - 1);
       for (size_t i = 0; i < kActionCount; ++i)
-        if (name == "key." + std::to_string(int(kActions[i].table)) + "." + kActions[i].id) g_keys[i] = value;
+        if (int(kActions[i].table) == tbl && id == kActions[i].id) {
+          g_keys[i] = value;
+          break;
+        }
     } else if (name.rfind("pad.", 0) == 0) {
-      const int i = std::atoi(name.c_str() + 4), v = std::atoi(value.c_str());
-      if (i >= 0 && i < rex::input::kPadControlCount && v >= 0 && v < rex::input::kPadControlCount) g_pad[i] = uint8_t(v);
+      char* end1 = nullptr;
+      char* end2 = nullptr;
+      long i = std::strtol(name.c_str() + 4, &end1, 10);
+      long v = std::strtol(value.c_str(), &end2, 10);
+      if (end1 != name.c_str() + 4 && *end1 == '\0' && end2 != value.c_str() && *end2 == '\0' &&
+          i >= 0 && i < rex::input::kPadControlCount && v >= 0 && v < rex::input::kPadControlCount)
+        g_pad[i] = uint8_t(v);
     } else {
-      const float f = float(std::atof(value.c_str()));
-      if (name == "mouse.foot_scale") g_mouse.foot = f;
-      if (name == "mouse.driving_scale") g_mouse.driving = f;
-      if (name == "mouse.flying_scale") g_mouse.flying = f;
-      if (name == "mouse.sub_scale") g_mouse.sub = f;
-      if (name == "mouse.invert") g_mouse.invert = value == "1";
-      if (name == "mouse.invert_flight") g_mouse.invert_flight = value == "1";
-      if (name == "mouse.invert_sub") g_mouse.invert_sub = value == "1";
+      char* end = nullptr;
+      const float f = std::strtof(value.c_str(), &end);
+      const bool valid_f = (end != value.c_str() && *end == '\0' && std::isfinite(f) && f >= 0.05f && f <= 10.0f);
+      if (valid_f && name == "mouse.foot_scale") g_mouse.foot = f;
+      else if (valid_f && name == "mouse.driving_scale") g_mouse.driving = f;
+      else if (valid_f && name == "mouse.flying_scale") g_mouse.flying = f;
+      else if (valid_f && name == "mouse.sub_scale") g_mouse.sub = f;
+      else if (name == "mouse.invert") g_mouse.invert = value == "1";
+      else if (name == "mouse.invert_flight") g_mouse.invert_flight = value == "1";
+      else if (name == "mouse.invert_sub") g_mouse.invert_sub = value == "1";
     }
   }
   Apply();
@@ -332,7 +349,7 @@ void DrawWindow(bool* open, float scale) {
         Changed();
       }
       ImGui::SameLine();
-      ImGui::TextDisabled(Capturing() ? "Press a key or mouse button (Esc cancels)..." : "Click a key to change it.");
+      ImGui::TextUnformatted(Capturing() ? "Press a key or mouse button (Esc cancels)..." : "Click a key to change it.");
       ImGui::BeginChild("keys", ImVec2(0, 0), false);
       for (const Group& g : kGroups) {
         if (!ImGui::CollapsingHeader(g.title, g.table == kShared || g.table == kFoot ? ImGuiTreeNodeFlags_DefaultOpen : 0))
@@ -356,7 +373,7 @@ void DrawWindow(bool* open, float scale) {
               if (ImGui::BeginPopupContextItem("clear")) {  // right click: unbind
                 if (ImGui::MenuItem("Clear")) {
                   (slot == 0 ? primary : secondary).clear();
-                  g_keys[i] = secondary.empty() ? primary : primary.empty() ? secondary : primary + "," + secondary;
+                  g_keys[i] = secondary.empty() ? primary : primary + "," + secondary;
                   Changed();
                 }
                 ImGui::EndPopup();

@@ -52,11 +52,10 @@ struct Topology {
 Topology ReadTopology() {
   Topology t;
   t.cpus = int(sysconf(_SC_NPROCESSORS_CONF));
-  std::vector<int> seen_first;  // first CPU of each core already counted
   for (int cpu = 0; cpu < t.cpus; cpu++) {
     std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_cpus_list");
     std::string list;
-    if (!(in >> list)) return Topology{};
+    if (!(in >> list)) continue;  // skip offline CPUs
     // "0-1" or "0,4" (siblings) or "8" (a core without SMT).
     int first = std::atoi(list.c_str());
     if (first != cpu) continue;  // a sibling of a core already seen
@@ -64,9 +63,11 @@ Topology ReadTopology() {
     (smt ? t.hot : t.background).push_back(cpu);
   }
   if (t.hot.size() < 4 || t.background.empty()) return Topology{};
-  // "8-11" style list for taskset (the E-cores are contiguous on Intel hybrid parts).
-  t.background_list = std::to_string(t.background.front());
-  if (t.background.size() > 1) t.background_list += "-" + std::to_string(t.background.back());
+  // Build an accurate comma-separated list (handles non-contiguous E-core indices too).
+  for (size_t i = 0; i < t.background.size(); i++) {
+    if (i) t.background_list += ',';
+    t.background_list += std::to_string(t.background[i]);
+  }
   return t;
 }
 
@@ -106,6 +107,7 @@ void PlaceBackground(bool pin, std::vector<int>& done) {
   while (dirent* e = readdir(dir)) {
     if (e->d_name[0] == '.') continue;
     int tid = std::atoi(e->d_name);
+    if (tid <= 0) continue;
     char path[64], name[32] = {};
     std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
     if (FILE* f = std::fopen(path, "r")) {
@@ -114,12 +116,13 @@ void PlaceBackground(bool pin, std::vector<int>& done) {
       std::fclose(f);
     }
     if (!IsBackgroundName(name)) continue;
-    bool seen = std::find(done.begin(), done.end(), tid) != done.end();
+    auto it = std::find(done.begin(), done.end(), tid);
+    const bool seen = it != done.end();
     if (pin && !seen) {
       if (SetAffinity(tid, Topo().background)) done.push_back(tid);
     } else if (!pin && seen) {
       SetAffinity(tid, AllCpus());
-      done.erase(std::find(done.begin(), done.end(), tid));
+      done.erase(it);
     }
   }
   closedir(dir);
@@ -144,7 +147,7 @@ void Placer() {
         pinned_tid[k] = 0;
       }
     }
-    PlaceBackground(want, background_done);
+    if (want || !background_done.empty()) PlaceBackground(want, background_done);
     if (applied != int(want)) {
       REXLOG_INFO("[linux] hot threads {} (P-cores {} {} {} {}, background CPUs {}); main {} d3d {} render {} cp {}",
                   want ? "pinned" : "unpinned", t.hot[0], t.hot[1], t.hot[2], t.hot[3], t.background_list,

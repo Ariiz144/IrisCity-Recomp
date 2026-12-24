@@ -88,9 +88,10 @@ uint64_t DrawDataHash(const DrawCommand& d, Translate&& physical) {
   };
   if (d.is_inline) return h;
   uint32_t first = d.start, last = d.start + d.count;  // vertex range [first, last)
+  if (last < first) return h;
   if (d.indexed && !d.inline_index_size) {
     uint32_t isz = d.index32 ? 4 : 2;
-    if (uint64_t(d.start + d.count) * isz > d.index_size) return h;
+    if (uint64_t(d.start) + d.count > d.index_size / isz) return h;
     const uint8_t* ip = physical(d.index_address);
     if (!ip) return h;
     ip += size_t(d.start) * isz;
@@ -99,16 +100,20 @@ uint64_t DrawDataHash(const DrawCommand& d, Translate&& physical) {
     for (uint32_t i = 0; i < d.count; i++) {
       uint32_t v = isz == 4 ? (uint32_t(ip[4 * i]) << 24 | uint32_t(ip[4 * i + 1]) << 16 | uint32_t(ip[4 * i + 2]) << 8 | ip[4 * i + 3])
                             : (uint32_t(ip[2 * i]) << 8 | ip[2 * i + 1]);
-      if (d.index32 || v != 0xFFFF) first = std::min(first, v), last = std::max(last, v + 1);
+      if (d.index32 ? v != 0xFFFFFFFFu : v != 0xFFFFu) first = std::min(first, v), last = std::max(last, v + 1);
     }
     if (first >= last) return h;
-    first += uint32_t(d.base_vertex), last += uint32_t(d.base_vertex);
+    const int64_t bfirst = int64_t(first) + d.base_vertex, blast = int64_t(last) + d.base_vertex;
+    if (bfirst < 0 || blast <= bfirst || blast > 0xFFFFFFFFll) return h;
+    first = uint32_t(bfirst), last = uint32_t(blast);
   }
   for (const auto& s : d.streams) {
     if (!s.address || !s.stride) continue;
     uint64_t lo = s.offset + uint64_t(first) * s.stride, hi = s.offset + uint64_t(last) * s.stride;
     if (hi > s.size || lo >= hi) continue;
-    mix(physical(s.address) + lo, uint32_t(hi - lo));
+    const uint8_t* sp = physical(s.address);
+    if (!sp) continue;
+    mix(sp + lo, uint32_t(hi - lo));
   }
   return h;
 }
@@ -211,9 +216,10 @@ struct FramePacket {
   uint32_t front_buffer = 0;  // guest texture object passed to Swap
 
   uint32_t Push(const void* data, uint32_t size) {
-    uint32_t at = uint32_t(arena.size());
+    const size_t at = arena.size();
+    if (at >= kFenceBit || size > kFenceBit - at) return 0;
     std::memcpy(arena.Grow(size), data, size);
-    return at;
+    return uint32_t(at);
   }
   // Empties the packet but keeps every buffer's capacity for the next frame.
   void Clear() {

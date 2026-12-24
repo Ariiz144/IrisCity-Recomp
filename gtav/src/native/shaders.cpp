@@ -75,7 +75,7 @@ const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t si
   return slot.get();
 }
 std::unordered_map<uint64_t, uint64_t> g_ucode_container;  // microcode hash -> container hash
-std::atomic<uint32_t> g_created{0}, g_dumped{0};
+std::atomic<uint32_t> g_dumped{0};
 // Bumped by every create: invalidates the per-thread lookup caches below.
 std::atomic<uint32_t> g_generation{1};
 
@@ -100,45 +100,37 @@ const CachedLookup& Lookup(uint32_t guest_object) {
   return e;
 }
 
-void OnCreate(const uint8_t* base, uint32_t container, uint32_t object, bool pixel) {
+void OnCreate(const uint8_t*, uint32_t container, uint32_t object, bool pixel) {
   if (!object || !container) return;
   const uint8_t* c = REX_KERNEL_MEMORY()->TranslateVirtual(container);
-  uint32_t flags = be32(c), size = be32(c + 4) + be32(c + 8);
-  if ((flags & 0xFFFFFF00) != 0x102A1100 || size > (16u << 20)) return;
-  uint64_t hash = XXH3_64bits(c, size);
+  if (!c) return;
+  const uint32_t flags = be32(c);
+  const uint64_t vsize = be32(c + 4), psize = be32(c + 8);
+  const uint64_t size = vsize + psize;
+  if ((flags & 0xFFFFFF00) != 0x102A1100 || vsize < 0x1C || size > (16u << 20)) return;
+  uint64_t hash = XXH3_64bits(c, size_t(size));
   // Xenia keys shaders by XXH3 of the raw (big-endian) microcode: the container's physical part,
   // located by the shader header (physical offset, size) at container + shaderOffset.
-  uint32_t header = be32(c + 0x18);
-  uint32_t ucode_offset = be32(c + 4) + be32(c + header), ucode_size = be32(c + header + 4);
-  uint64_t ucode_hash = ucode_offset + ucode_size <= size ? XXH3_64bits(c + ucode_offset, ucode_size) : 0;
+  const uint64_t header = be32(c + 0x18);
+  bool ucode_ok = false;
+  uint64_t ucode_offset = 0, ucode_size = 0, ucode_hash = 0;
+  if (header + 8 <= vsize) {
+    ucode_offset = vsize + be32(c + size_t(header));
+    ucode_size = be32(c + size_t(header) + 4);
+    ucode_ok = ucode_offset + ucode_size <= size;
+    if (ucode_ok) ucode_hash = XXH3_64bits(c + size_t(ucode_offset), size_t(ucode_size));
+  }
   {
     std::lock_guard lock(g_mutex);
     g_object_hash[object] = hash;
     g_object_ucode_hash[object] = ucode_hash;
-    g_object_consts[object] = ucode_offset + ucode_size <= size
-                                  ? MakeConstantUse(pixel, c + ucode_offset, ucode_size, ucode_hash)
+    g_object_consts[object] = ucode_ok
+                                  ? MakeConstantUse(pixel, c + size_t(ucode_offset), uint32_t(ucode_size), ucode_hash)
                                   : &g_all_constants;
-    g_ucode_container[ucode_hash] = hash;
+    if (ucode_hash) g_ucode_container[ucode_hash] = hash;
     g_generation.fetch_add(1, std::memory_order_release);
   }
-  OnShaderCreated(c, size, hash, pixel);
-  uint32_t created = g_created.fetch_add(1, std::memory_order_relaxed);
-  if (created < 4) {
-    // Layout discovery: which object field points at the (physical) microcode copy?
-    const uint8_t* phys = c + be32(c + 4);
-    auto* mem = REX_KERNEL_MEMORY();
-    const uint8_t* obj = mem->TranslateVirtual(object);
-    for (uint32_t off = 0; off < 872; off += 4) {
-      uint32_t v = be32(obj + off);
-      if (v < 0x1000) continue;
-      const uint8_t* cand = (v >= 0x80000000) ? mem->TranslateVirtual(v) : mem->TranslatePhysical(v);
-      if (v < 0x20000000 || v >= 0xA0000000) {
-        if (std::memcmp(cand, phys, 32) == 0)
-          REXLOG_INFO("[native-probe] {} obj {:08X}: microcode ptr at +{} = {:08X} (phys size {})",
-                      pixel ? "ps" : "vs", object, off, v, be32(c + 8));
-      }
-    }
-  }
+  OnShaderCreated(c, size_t(size), hash, pixel);
   const std::string& dir = REXCVAR_GET(gtav_native_shader_dump);
   if (dir.empty()) return;
   auto path = std::filesystem::path(dir) / fmt::format("{}_{:016X}.bin", pixel ? "ps" : "vs", hash);

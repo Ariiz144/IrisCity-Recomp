@@ -258,6 +258,11 @@ class Renderer {
     }
     if (timed_out) {
       st.timeouts++;
+      uint64_t rec_through;
+      {
+        std::lock_guard lock(recorded_mutex_);
+        rec_through = recorded_through_;
+      }
       size_t queued;
       {
         std::lock_guard lock(mutex_);
@@ -267,7 +272,7 @@ class Renderer {
       if (logged++ < 20)
         REXLOG_INFO("[native] swap wait timed out: waiting for guest frame {}, recorded through {}, last noted {}, "
                     "{} queued, renderer state {} on frame {}",
-                    index, recorded_through_, last_noted_.load(), queued, render_state_.load(), render_frame_.load());
+                    index, rec_through, last_noted_.load(), queued, render_state_.load(), render_frame_.load());
     }
     if (st.swaps == 600) {
       REXLOG_INFO("[native] command processor waited for the renderer at {} of 600 swaps (avg {:.2f} max {:.2f} ms, "
@@ -943,7 +948,7 @@ class Renderer {
                   return true;
                 }
 #endif
-                MenuInput(e);
+                if (!forwarded_copy) MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
                 ForwardInput(e);
 #endif
@@ -1123,14 +1128,12 @@ class Renderer {
     const bool enough_new = pipelines_since_save_ >= 16 && elapsed >= std::chrono::seconds(120);
     const bool trickle_due = elapsed >= std::chrono::seconds(300);
     if (!enough_new && !trickle_due) return;
+    // Check cache_writing_ before resetting counters so skipped saves retry next frame.
+    if (cache_writing_.exchange(true)) return;  // the previous save is still being written
     last_cache_save_ = now;
     pipelines_since_save_ = 0;
-    // Both the get (vkGetPipelineCacheData copies the whole cache: ~9 ms for 17 MB, a render-thread
-    // stall every 20 s while new pipelines appear) and the write (~33 MB on the busy E: disk took
-    // ~2 s) run on a background thread. The pipeline cache is internally synchronized: the compile
-    // workers already create pipelines against it from several threads at once.
-    if (cache_writing_.exchange(true)) return;  // the previous save is still being written
-    std::thread([this] {
+    if (cache_save_thread_.joinable()) cache_save_thread_.join();
+    cache_save_thread_ = std::thread([this] {
       auto get_start = std::chrono::steady_clock::now();
       std::vector<uint8_t> data = plume::GetVulkanPipelineCacheData(device_.get());
       double get_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - get_start).count();
@@ -1143,17 +1146,25 @@ class Renderer {
       std::filesystem::create_directories(PipelineCachePath().parent_path(), ec);
       auto tmp = PipelineCachePath();
       tmp += ".tmp";
+      bool ok = false;
       if (FILE* f = std::fopen(tmp.string().c_str(), "wb")) {
-        bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-        std::fclose(f);
-        if (ok) std::filesystem::rename(tmp, PipelineCachePath(), ec);
+        ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+        ok &= std::fclose(f) == 0;
       }
-      REXLOG_INFO("[native] pipeline cache saved: {} KB (get {:.0f} ms, write {:.0f} ms)", data.size() / 1024, get_ms,
-                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+      if (ok) {
+        std::filesystem::rename(tmp, PipelineCachePath(), ec);
+        if (ec) std::filesystem::remove(tmp, ec);
+      } else {
+        std::filesystem::remove(tmp, ec);
+      }
+      if (ok && !ec)
+        REXLOG_INFO("[native] pipeline cache saved: {} KB (get {:.0f} ms, write {:.0f} ms)", data.size() / 1024, get_ms,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
       cache_writing_ = false;
-    }).detach();
+    });
   }
   std::atomic<bool> cache_writing_{false};
+  std::thread cache_save_thread_;
 
   void WaitFenceSubmitted(uint32_t slot) {
     std::unique_lock lock(fence_mu_);
@@ -1840,7 +1851,7 @@ class Renderer {
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
     constexpr double kHitchMs = 50.0;
 #else
-    constexpr double kHitchMs = 25.0;
+    constexpr double kHitchMs = 40.0;
 #endif
     double interval = last_present_.time_since_epoch().count() ? ms(present_end - last_present_) : 0;
     last_present_ = present_end;
@@ -1849,12 +1860,18 @@ class Renderer {
     if (backend_ok_) MaybeSavePipelineCache(backend_.LastStats().pipelines_created + backend_.TakeWarmCompiled());
     if (interval > kHitchMs && backend_ok_) {
       auto st = backend_.LastStats();
-      REXLOG_INFO("[native] hitch {:.1f} ms at guest frame {}: record {:.1f} ms, wait {:.1f} ms, {} new pipelines, "
-                  "{} textures, {} draws (misses: shaders {:.1f} pipelines {:.1f} textures {:.1f} ms; resolves {:.1f} ms)",
-                  interval, frame.index, ms(record_end - record_start), ms(wait_end - wait_start),
-                  st.pipelines_created, st.textures, st.draws, st.shader_ms, st.pipeline_ms, st.texture_ms,
-                  st.resolve_ms);
+      const double gap_ms = last_submit_end_.time_since_epoch().count() ? ms(wait_start - last_submit_end_) : 0.0;
+      REXLOG_INFO("[native] hitch {:.1f} ms at guest frame {}: gap {:.1f} wait {:.1f} record {:.1f} acq {:.1f} sub {:.1f} ms | "
+                  "rec[evict {:.1f} prehash {:.1f} harvest {:.1f} front {:.1f} swait {:.1f} wb {:.1f}] | "
+                  "{} pipes, {} tex ({} cr {:.1f} ms), {} buf_cr ({:.1f} ms), {} draws "
+                  "(misses: sh {:.1f} pi {:.1f} tx {:.1f} res {:.1f} ms)",
+                  interval, frame.index, gap_ms, ms(wait_end - wait_start), ms(record_end - record_start),
+                  ms(acquire_end - main_submit_end), ms(submit_end - acquire_end),
+                  st.evict_ms, st.prehash_ms, st.harvest_ms, st.front_ms, st.stream_wait_ms, st.writeback_ms,
+                  st.pipelines_created, st.textures, st.tex_creates, st.tex_create_ms, st.buf_creates, st.buf_create_ms,
+                  st.draws, st.shader_ms, st.pipeline_ms, st.texture_ms, st.resolve_ms);
     }
+    last_submit_end_ = submit_end;
     timing_.acquire_sum += ms(acquire_end - main_submit_end);
     timing_.submit_sum += ms(submit_end - record_end);
     timing_.present_sum += ms(present_end - submit_end);
@@ -1961,7 +1978,7 @@ class Renderer {
       }
       no_decl += d.element_count == 0;
       // Inline (BeginIndexedVertices) indices carry their own size; index_size is 0 for them.
-      if (d.indexed && !d.index32 && !d.inline_index_size && uint64_t(d.start + d.count) * 2 > d.index_size) {
+      if (d.indexed && !d.index32 && !d.inline_index_size && uint64_t(d.start) + d.count > d.index_size / 2) {
         bad_ib16++;
         if (logged_bad_ib_++ < 12)
           REXLOG_INFO("[native]   ib16 out of range: start {} count {} base {} ib {:08X} size {} prim {} vs {:016X}",
@@ -1998,6 +2015,16 @@ class Renderer {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);  // keep it on the performance cores
 #endif
     if (!Init()) {
+      OnRendererFailed();
+      {
+        std::lock_guard lock(swap_mutex_);
+        guest_swaps_.clear();
+      }
+      {
+        std::lock_guard lock(recorded_mutex_);
+        recorded_through_ = UINT64_MAX;
+      }
+      recorded_cv_.notify_all();
       {
         std::lock_guard lock(mutex_);
         failed_ = true;
@@ -2182,7 +2209,7 @@ class Renderer {
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
   uint64_t native_dump_at_ = 0;  // guest frame to dump (F9; delayed in shadow mode)
-  std::chrono::steady_clock::time_point last_present_{}, last_cache_save_{};
+  std::chrono::steady_clock::time_point last_present_{}, last_submit_end_{}, last_cache_save_{};
   uint32_t pipelines_since_save_ = 0;
   std::mutex mutex_;
   std::condition_variable cv_, space_cv_;  // frame queued / queue has room
@@ -2255,24 +2282,35 @@ class Renderer {
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<std::function<void()>> jobs;
+    std::thread thread;
     bool started = false;
+    bool stop = false;
+    ~Resetter() {
+      {
+        std::lock_guard lock(mutex);
+        stop = true;
+      }
+      cv.notify_all();
+      if (thread.joinable()) thread.join();
+    }
     void Push(std::function<void()> job) {
       std::lock_guard lock(mutex);
       if (!started) {
         started = true;
-        std::thread([this] {
+        thread = std::thread([this] {
           NameThread("gtav-reset");
           for (;;) {
             std::function<void()> j;
             {
               std::unique_lock lock(mutex);
-              cv.wait(lock, [this] { return !jobs.empty(); });
+              cv.wait(lock, [this] { return stop || !jobs.empty(); });
+              if (stop && jobs.empty()) return;
               j = std::move(jobs.front());
               jobs.pop_front();
             }
             j();
           }
-        }).detach();
+        });
       }
       jobs.push_back(std::move(job));
       cv.notify_one();

@@ -70,7 +70,10 @@ void StatsSwap(Clock::time_point begin, Clock::time_point end, uint32_t device) 
   REXLOG_INFO("[native] fps={:.1f} avg={:.2f}ms max={:.2f}ms p99={:.2f}ms p95={:.2f}ms swap={:.2f}ms/frame dev=0x{:08X}{}",
               f.frames / window, window * 1000.0 / f.frames, f.max_ms, p99, p95, f.swap_ms / f.frames, device,
               per_frame);
-  f = FrameStats{};
+  f.frames = 0;
+  f.swap_ms = 0;
+  f.max_ms = 0;
+  f.intervals.clear();
   f.window_start = end;
   f.last_swap = end;
 }

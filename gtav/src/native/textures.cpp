@@ -30,6 +30,10 @@ REXCVAR_DEFINE_INT32(gtav_native_decode_bc, -1, "GTAV",
 #include <bit>
 #include <cstring>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 namespace gtav::native {
 namespace {
 
@@ -42,9 +46,6 @@ enum class Convert { kNone, k565, k1555, k4444, k2_10_10_10, kBC1, kBC2, kBC3, k
 // Apple's phone GPUs have no BC (DXT) formats: on iOS block-compressed textures are decoded on the
 // CPU. A block row of the guest becomes the block's 4 texel rows, one after the other, so a decoded
 // block row is `cols * host_bytes_per_block` bytes like every other conversion here.
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 }  // namespace
 }  // namespace gtav::native
@@ -400,8 +401,11 @@ bool Decode3D(const rex::graphics::TextureInfo& info, const HostFormat& host, ui
   mip.width = cols * bw;
   mip.height = rows * bh;
   mip.row_texels = cols * bw;
-  out->data.assign(size_t(cols) * host_bpb * rows * depth, 0);
-  std::vector<uint8_t> row(size_t(cols) * bpb);
+  const size_t total_bytes = size_t(cols) * host_bpb * rows * depth;
+  if (total_bytes > (256u << 20)) return false;
+  out->data.assign(total_bytes, 0);
+  thread_local std::vector<uint8_t> row;
+  row.resize(size_t(cols) * bpb);
   for (uint32_t z = 0; z < depth; z++) {
     for (uint32_t by = 0; by < rows; by++) {
       for (uint32_t bx = 0; bx < cols; bx++) {
@@ -501,6 +505,16 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
   out->volume = false;
   out->mip_count = mip_count;
   out->data.clear();
+  {
+    size_t reserve_bytes = 0;
+    for (uint32_t m = 0; m < mip_count; m++) {
+      uint32_t mw = std::max(width >> m, 1u), mh = std::max(height >> m, 1u);
+      uint32_t cols = (mw + bw - 1) / bw, rows = (mh + bh - 1) / bh;
+      const uint32_t host_bpb = host.convert == Convert::kNone ? bpb : host.host_bytes_per_block;
+      reserve_bytes = ((reserve_bytes + 15) & ~size_t(15)) + size_t(cols) * host_bpb * rows;
+    }
+    out->data.reserve(reserve_bytes);
+  }
   thread_local std::vector<uint8_t> row;
   for (uint32_t m = 0; m < mip_count; m++) {
     uint32_t ox = 0, oy = 0;
@@ -558,8 +572,12 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
   // Adreno cannot sample R16G16B16A16_UNORM at all (no SAMPLED_IMAGE format feature): store the
   // same 0..1 values as SNORM (sampled and filtered there), 15 bits of the 16.
   if (out->format == RenderFormat::R16G16B16A16_UNORM) {
-    auto* v = reinterpret_cast<uint16_t*>(out->data.data());
-    for (size_t i = 0, n = out->data.size() / 2; i < n; i++) v[i] >>= 1;
+    for (size_t i = 0, n = out->data.size(); i + 2 <= n; i += 2) {
+      uint16_t v;
+      std::memcpy(&v, out->data.data() + i, 2);
+      v >>= 1;
+      std::memcpy(out->data.data() + i, &v, 2);
+    }
     out->format = RenderFormat::R16G16B16A16_SNORM;
   }
 #endif

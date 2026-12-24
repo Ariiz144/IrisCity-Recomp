@@ -281,9 +281,18 @@ REX_HOOK_RAW(sub_82CE9CA8) {
   __imp__sub_82CE9CA8(ctx, base);
   const auto now = std::chrono::steady_clock::now();
   int request = rex::input::mnk::TakeWeaponRequest();
-  if (!request && now < g_next_check) return;
-  if (g_busy.exchange(true)) return;
-  g_next_check = now + std::chrono::milliseconds(30);
+  static std::atomic<int64_t> g_next_check_ns{0};
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+  if (!request && now_ns < g_next_check_ns.load(std::memory_order_relaxed)) return;
+  if (g_busy.exchange(true)) {
+    if (request) {
+      // Keep the request from being silently dropped when another call is active.
+      static std::atomic<int> g_deferred_request{0};
+      g_deferred_request.store(request, std::memory_order_release);
+    }
+    return;
+  }
+  g_next_check_ns.store(now_ns + 30'000'000ll, std::memory_order_relaxed);
   const uint32_t ped = Load32(base, Load32(base, call));
   static bool logged = false;
   if (!logged) {
@@ -634,9 +643,10 @@ void StartVehicleContextPoll() {
       if (!VirtualQuery(base + 0x839F64DB, &info, sizeof(info)) || info.State != MEM_COMMIT) continue;
       a = base[0x839F64F1], b = base[0x839F64DB];
 #else
-      if (!gtav::native::SafeReadMemory(&a, base + 0x839F64F1, 1) ||
-          !gtav::native::SafeReadMemory(&b, base + 0x839F64DB, 1))
-        continue;
+      // Read both flags (0x839F64DB..0x839F64F1) in one syscall.
+      uint8_t flags[0x839F64F1 - 0x839F64DB + 1] = {};
+      if (!gtav::native::SafeReadMemory(flags, base + 0x839F64DB, sizeof(flags))) continue;
+      b = flags[0], a = flags[sizeof(flags) - 1];
 #endif
       if (REXCVAR_GET(gtav_trace_cutscene_audio)) {
         static std::string last_line;
@@ -671,7 +681,7 @@ void StartVehicleContextPoll() {
           }
         }
       }
-      const bool paused = a || b;
+      const bool paused = (a != 0) && (b == 0);
       if (paused != last) {
         last = paused;
         rex::input::mnk::SetFrontendActive(paused);

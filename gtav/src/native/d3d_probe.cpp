@@ -39,10 +39,11 @@ namespace {
 constexpr int kCallers = 4;
 
 struct Probe {
-  uint32_t addr = 0;
+  std::atomic<uint32_t> addr{0};
   std::atomic<uint64_t> calls{0};
   std::atomic<uint32_t> callers[kCallers]{};
   std::atomic<bool> sampled{false};
+  std::atomic<bool> sample_ready{false};
   uint32_t args[6]{};
   double f1 = 0;
   std::atomic<uint32_t> checks{0};
@@ -70,7 +71,7 @@ std::atomic<uint64_t> g_frames{0};
 
 [[maybe_unused]] void Hit(int index, uint32_t addr, PPCContext& ctx, const uint8_t* base) {
   Probe& p = g_probes[index];
-  p.addr = addr;
+  p.addr.store(addr, std::memory_order_relaxed);
   p.calls.fetch_add(1, std::memory_order_relaxed);
   uint32_t lr = uint32_t(ctx.lr);
   for (auto& c : p.callers) {
@@ -81,10 +82,11 @@ std::atomic<uint64_t> g_frames{0};
       if (c.compare_exchange_strong(expected, lr) || expected == lr) break;
     }
   }
-  if (!p.sampled.exchange(true)) {
+  if (!p.sampled.exchange(true, std::memory_order_acq_rel)) {
     uint32_t a[6] = {ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32};
     std::copy(a, a + 6, p.args);
     p.f1 = ctx.f1.f64;
+    p.sample_ready.store(true, std::memory_order_release);
   }
   if (p.checks.load(std::memory_order_relaxed) < kMagicChecks) {
     p.checks.fetch_add(1, std::memory_order_relaxed);
@@ -99,7 +101,8 @@ std::atomic<uint64_t> g_frames{0};
 
 void Dump() {
   std::string path = gtav::native::LogPath("d3d_probe.csv");
-  std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
   FILE* f = std::fopen(path.c_str(), "w");
   if (!f) return;
   uint64_t frames = g_frames.load();
@@ -107,11 +110,15 @@ void Dump() {
   for (auto& p : g_probes) {
     uint64_t n = p.calls.load();
     if (!n) continue;
-    std::fprintf(f, "%08X,%llu,%.2f,", p.addr, (unsigned long long)n, frames ? double(n) / frames : 0.0);
+    std::fprintf(f, "%08X,%llu,%.2f,", p.addr.load(std::memory_order_relaxed), (unsigned long long)n,
+                 frames ? double(n) / frames : 0.0);
     for (auto& c : p.callers)
       if (uint32_t v = c.load()) std::fprintf(f, "%08X ", v);
-    std::fprintf(f, ",%08X,%08X,%08X,%08X,%08X,%08X,%g,%X\n", p.args[0], p.args[1], p.args[2], p.args[3],
-                 p.args[4], p.args[5], p.f1, p.shader_args.load());
+    if (p.sample_ready.load(std::memory_order_acquire))
+      std::fprintf(f, ",%08X,%08X,%08X,%08X,%08X,%08X,%g,%X\n", p.args[0], p.args[1], p.args[2], p.args[3],
+                   p.args[4], p.args[5], p.f1, p.shader_args.load());
+    else
+      std::fprintf(f, ",0,0,0,0,0,0,0,%X\n", p.shader_args.load());
   }
   std::fprintf(f, "# frames=%llu\n", (unsigned long long)frames);
   std::fclose(f);
