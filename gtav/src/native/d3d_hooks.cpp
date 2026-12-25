@@ -4,6 +4,7 @@
 #include "capture.h"
 #include "d3d_map.h"
 #include "renderer.h"
+#include "resource_table.h"
 #include "stats.h"
 
 #include <rex/cvar.h>
@@ -210,4 +211,68 @@ REX_HOOK_RAW(sub_838146B8) {
   auto begin = std::chrono::steady_clock::now();
   __imp__sub_838146B8(ctx, base);
   StatsSwap(begin, std::chrono::steady_clock::now(), device);
+}
+
+// --- Phase A: Explicit TU27 D3D9 resource lifecycle & pass-binding hooks ---
+
+static inline uint32_t ReadBe32(const uint8_t* base, uint32_t addr) {
+  uint32_t v = 0;
+  std::memcpy(&v, base + addr, 4);
+  return __builtin_bswap32(v);
+}
+
+// D3DDevice_CreateVertexBuffer(size, usage) -> D3DVertexBuffer* (32B header, backing|3 at +24)
+REX_EXTERN(__imp__sub_8380EDF0);
+REX_HOOK_RAW(sub_8380EDF0) {
+  const uint32_t size = ctx.r3.u32;
+  __imp__sub_8380EDF0(ctx, base);
+  const uint32_t obj = ctx.r3.u32;
+  if (obj) OnCreateResource(ResourceKind::kVertexBuffer, obj, ReadBe32(base, obj + 24) & ~3u, size);
+}
+
+// D3DDevice_CreateIndexBuffer(size, usage, fmt) -> D3DIndexBuffer* (32B header, backing at +24)
+REX_EXTERN(__imp__sub_8380EEC8);
+REX_HOOK_RAW(sub_8380EEC8) {
+  const uint32_t size = ctx.r3.u32;
+  __imp__sub_8380EEC8(ctx, base);
+  const uint32_t obj = ctx.r3.u32;
+  if (obj) OnCreateResource(ResourceKind::kIndexBuffer, obj, ReadBe32(base, obj + 24), size);
+}
+
+// D3DDevice_CreateTexture(...) -> D3DBaseTexture* (52B header, base addr at +32)
+REX_EXTERN(__imp__sub_8380A598);
+REX_HOOK_RAW(sub_8380A598) {
+  __imp__sub_8380A598(ctx, base);
+  const uint32_t obj = ctx.r3.u32;
+  if (obj) OnCreateResource(ResourceKind::kTexture, obj, ReadBe32(base, obj + 32) & ~0xFFFu, 0);
+}
+
+// D3DDevice_CreateSurface(...) -> D3DSurface* (48B header, surface info at +28)
+REX_EXTERN(__imp__sub_8380A6B8);
+REX_HOOK_RAW(sub_8380A6B8) {
+  __imp__sub_8380A6B8(ctx, base);
+  const uint32_t obj = ctx.r3.u32;
+  if (obj) OnCreateResource(ResourceKind::kSurface, obj, ReadBe32(base, obj + 28), 0);
+}
+
+// D3DResource_Release(res) -> new refcount (0 triggers D3DResource_Destroy 0x8380F7C8)
+REX_EXTERN(__imp__sub_8380FA70);
+REX_HOOK_RAW(sub_8380FA70) {
+  const uint32_t res = ctx.r3.u32;
+  __imp__sub_8380FA70(ctx, base);
+  if (res && ctx.r3.u32 == 0) OnReleaseResource(res, 0);
+}
+
+// D3DDevice_SetRenderTarget(dev, index, surface)
+REX_EXTERN(__imp__sub_83807660);
+REX_HOOK_RAW(sub_83807660) {
+  OnSetRenderTarget(ctx.r4.u32, ctx.r5.u32);
+  __imp__sub_83807660(ctx, base);
+}
+
+// D3DDevice_SetDepthStencilSurface(dev, surface)
+REX_EXTERN(__imp__sub_838079F0);
+REX_HOOK_RAW(sub_838079F0) {
+  OnSetDepthStencilSurface(ctx.r4.u32);
+  __imp__sub_838079F0(ctx, base);
 }

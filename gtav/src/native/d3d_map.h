@@ -24,6 +24,17 @@ constexpr uint32_t kSetPendingRenderStates = 0x83818300; // 1.00
 constexpr uint32_t kSetScissorRect = 0x838072C8;         // 1.00
 constexpr uint32_t kSetViewport = 0x8380DC68;            // 0.54, unconfirmed
 
+// Phase A verified TU27 XDK resource lifecycle entry points (from codegen inspection).
+constexpr uint32_t kSetRenderTarget = 0x83807660;        // (dev, index, surface)
+constexpr uint32_t kSetDepthStencilSurface = 0x838079F0; // (dev, surface)
+constexpr uint32_t kCreateTexture = 0x8380A598;          // (...) -> D3DBaseTexture* (52B header)
+constexpr uint32_t kCreateSurface = 0x8380A6B8;          // (...) -> D3DSurface* (48B header)
+constexpr uint32_t kResourceAddRef = 0x8380ED78;         // (res) -> new refcount
+constexpr uint32_t kCreateVertexBuffer = 0x8380EDF0;     // (size, usage) -> D3DVertexBuffer* (32B header)
+constexpr uint32_t kCreateIndexBuffer = 0x8380EEC8;      // (size, usage, fmt) -> D3DIndexBuffer* (32B header)
+constexpr uint32_t kResourceDestroy = 0x8380F7C8;        // (res)
+constexpr uint32_t kResourceRelease = 0x8380FA70;        // (res) -> new refcount
+
 // D3D::CDevice layout (offsets shared with Skate 3's XDK).
 constexpr uint32_t kDevFetchConstants = 0x480;  // 32 x 6 dwords (xe_gpu_texture_fetch_t)
 constexpr uint32_t kDevVsConstants = 1920;      // ALU constant shadow, bank 0x4000
