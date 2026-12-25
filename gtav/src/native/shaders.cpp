@@ -60,6 +60,7 @@ const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t si
     use->runs.clear();
     use->count = 0;
     use->packed_size = 0;
+    use->group_mask = 0;
     for (uint32_t r = 0; r < 256; r++) {
       if (!((bits[r >> 6] >> (r & 63)) & 1)) continue;
       // Gaps of up to 2 registers are copied too: fewer, longer copies.
@@ -69,7 +70,12 @@ const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t si
         use->runs.push_back({uint16_t(r), 1});
       use->count = r + 1;
     }
-    for (const auto& run : use->runs) use->packed_size += 16u * run.count;
+    for (const auto& run : use->runs) {
+      use->packed_size += 16u * run.count;
+      const uint32_t g0 = run.first >> 2;
+      const uint32_t g1 = (run.first + run.count - 1) >> 2;
+      for (uint32_t g = g0; g <= g1 && g < 64; g++) use->group_mask |= 1ull << g;
+    }
   }
   if (size >= 4)
     use->texture_mask = rex_shader_texture_fetch_mask(pixel, reinterpret_cast<const uint32_t*>(ucode), size / 4);

@@ -133,6 +133,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_dump_on_collapse, false, "GTAV",
                     "Diagnostic: dump the first frame with a collapsed tree leaf draw (tree orbs)");
 REXCVAR_DEFINE_BOOL(gtav_native_pm4_scan, false, "GTAV",
                     "Diagnostic: log ALU constant writes found in the PM4 stream between draws (tree orbs)");
+REXCVAR_DEFINE_BOOL(gtav_native_const_dirty, true, "GTAV",
+                    "Skip memcmp/memcpy of unchanged VS/PS constant blocks using dirty group tracking from "
+                    "Set*ShaderConstantF / FlushConstants / InlineConstants hooks");
+REXCVAR_DEFINE_BOOL(gtav_native_verify_const_dirty, false, "GTAV",
+                    "Diagnostic: verify skipped constant blocks against the device shadow and log mismatches");
 REXCVAR_DEFINE_INT32(gtav_native_layout_probe, 0, "GTAV",
                      "Log objects and register shadow for the first draws of this guest frame");
 
@@ -162,6 +167,23 @@ struct InlineConstants {
 };
 InlineConstants g_inline_consts;
 
+// Per-bank dirty generation per 4-register group (LSB = regs 0-3), bumped by OnInlineConstants,
+// OnSetConstants, and OnFlushConstants so RecordDraw can skip comparing/copying clean constant blocks.
+uint64_t g_const_epoch = 1;
+uint64_t g_const_group_gen[2][64] = {};
+uint64_t g_prev_const_epoch[2] = {};
+uint32_t g_prev_fetch_tex_mask = 0;
+uint32_t g_const_dirty_skips[2] = {};
+uint32_t g_const_dirty_mismatch_logged = 0;
+
+void MarkConstRange(uint32_t bank, uint32_t start, uint32_t count) {
+  if (bank > 1 || !count || start >= 256) return;
+  const uint32_t end = std::min(start + count, 256u) - 1;
+  const uint32_t g0 = start >> 2, g1 = end >> 2;
+  const uint64_t e = ++g_const_epoch;
+  for (uint32_t g = g0; g <= g1; g++) g_const_group_gen[bank][g] = e;
+}
+
 void FlushInlineConstants() {
   auto& c = g_inline_consts;
   if (!c.pending_ptr) return;
@@ -171,7 +193,8 @@ void FlushInlineConstants() {
     return;
   }
   const uint32_t limit = c.pending_start < 256 ? 256 - c.pending_start : 0;
-  for (uint32_t i = 0; i < c.pending_count && i < limit; i++) {
+  const uint32_t n = std::min(c.pending_count, limit);
+  for (uint32_t i = 0; i < n; i++) {
     const uint32_t idx = c.pending_start + i;
     std::memcpy(c.data[c.pending_bank][idx], src + 16 * i, 16);
     if (!c.valid[c.pending_bank][idx]) {
@@ -179,6 +202,7 @@ void FlushInlineConstants() {
       c.valid_count++;
     }
   }
+  MarkConstRange(c.pending_bank, c.pending_start, n);
   c.any = c.valid_count > 0;
   c.pending_ptr = 0;
 }
@@ -249,6 +273,7 @@ void OnInlineConstants(uint32_t bank, uint32_t start, uint32_t count, uint32_t d
 
 void OnSetConstants(uint32_t bank, uint32_t start, uint32_t count) {
   FlushInlineConstants();
+  MarkConstRange(bank, start, count);
   auto& c = g_inline_consts;
   if (!c.any || bank > 1 || start >= 256) return;
   const uint32_t end = start + std::min(count, 256u - start);
@@ -263,6 +288,11 @@ void OnSetConstants(uint32_t bank, uint32_t start, uint32_t count) {
 
 void OnFlushConstants(uint32_t bank, uint64_t dirty_mask) {
   FlushInlineConstants();
+  if (bank <= 1 && dirty_mask) {
+    const uint64_t e = ++g_const_epoch;
+    for (uint32_t group = 0; group < 64; group++)
+      if (dirty_mask & (1ull << (63 - group))) g_const_group_gen[bank][group] = e;
+  }
   auto& c = g_inline_consts;
   if (!c.any || bank > 1) return;
   for (uint32_t group = 0; group < 64; group++)
@@ -1053,16 +1083,48 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   // block instead (the replay then skips the byte swap and texture lookups by offset). Compared
   // before copying: pushing 10 KB a draw and taking it back cost ~8% of the game thread.
   const DrawCommand* prev = g_packet.draws.empty() ? nullptr : &g_packet.draws.back();
-  // Blocks keep their full size (the renderer reads them by offset), but only the registers the
-  // shaders read are copied and compared (the rest of a block is undefined).
-  auto push_or_share = [](const uint8_t* src, uint32_t size, const uint32_t* previous, int kind) {
-    g_copy_bytes[kind][0] += size;
-    if (previous && std::memcmp(src, g_packet.At(*previous), size) == 0) return *previous;
-    g_copy_bytes[kind][1] += size;
-    return g_packet.Push(src, size);
-  };
-  d.fetch = push_or_share(dev + d3d::kDevFetchConstants, kFetchSize, prev ? &prev->fetch : nullptr, 0);
+  const ConstantUse& vs_use = ShaderConstants(vertex_shader);
+  static const ConstantUse kNoConstants{0, 0, 0, {}, 0};
+  const ConstantUse& ps_use = pixel_shader ? ShaderConstants(pixel_shader) : kNoConstants;
+  // Fetch constants: only compare the texture slots the bound shaders actually sample (unsampled
+  // slots hold vertex fetch addresses that change on almost every draw, causing ~89% miss rates).
+  {
+    const uint8_t* fsrc = dev + d3d::kDevFetchConstants;
+    const uint32_t tex_mask = vs_use.texture_mask | ps_use.texture_mask;
+    bool reused = false;
+    if (prev && tex_mask != ~0u && (tex_mask & ~g_prev_fetch_tex_mask) == 0) {
+      const uint8_t* old = g_packet.At(prev->fetch);
+      bool same = true;
+      uint32_t cmp_bytes = 0;
+      for (uint32_t m = tex_mask; m; m &= m - 1) {
+        const uint32_t off = std::countr_zero(m) * 24u;
+        cmp_bytes += 24u;
+        if (std::memcmp(fsrc + off, old + off, 24u) != 0) {
+          same = false;
+          break;
+        }
+      }
+      g_copy_bytes[0][0] += cmp_bytes;
+      if (same) {
+        d.fetch = prev->fetch;
+        reused = true;
+      }
+    } else if (prev) {
+      g_copy_bytes[0][0] += kFetchSize;
+      if (std::memcmp(fsrc, g_packet.At(prev->fetch), kFetchSize) == 0) {
+        d.fetch = prev->fetch;
+        reused = true;
+      }
+    }
+    if (!reused) {
+      g_copy_bytes[0][1] += kFetchSize;
+      d.fetch = g_packet.Push(fsrc, kFetchSize);
+      g_prev_fetch_tex_mask = tex_mask;
+    }
+  }
   FlushInlineConstants();
+  const bool use_dirty = REXCVAR_GET(gtav_native_const_dirty);
+  const bool verify_dirty = REXCVAR_GET(gtav_native_verify_const_dirty);
   // Constants the D3D shadow does not hold yet (written by inline PM4 packets) are patched in.
   // Stored tightly packed in the arena (runs back-to-back, use.packed_size bytes total) instead of
   // sparse 4 KB kAluSize holes to avoid ~20 MB/frame of L3 cache pollution on the i5-1135G7.
@@ -1072,8 +1134,8 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
     if (!bytes) return 0u;
     const uint8_t* src = shadow;
     alignas(16) uint8_t patched[kAluSize];
+    bool any_patched = false;
     if (g_inline_consts.any) {
-      bool any_patched = false;
       for (const auto& run : use.runs)
         for (uint32_t i = run.first; i < uint32_t(run.first + run.count); i++)
           if (g_inline_consts.valid[bank][i]) {
@@ -1086,6 +1148,36 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
           for (uint32_t i = run.first; i < uint32_t(run.first + run.count); i++)
             if (g_inline_consts.valid[bank][i]) std::memcpy(patched + 16 * i, g_inline_consts.data[bank][i], 16);
         src = patched;
+      }
+    }
+    if (use_dirty && previous && prev_use == &use && g_prev_const_epoch[bank] != 0 && !any_patched) {
+      bool dirty = false;
+      for (uint64_t m = use.group_mask; m; m &= m - 1) {
+        if (g_const_group_gen[bank][std::countr_zero(m)] > g_prev_const_epoch[bank]) {
+          dirty = true;
+          break;
+        }
+      }
+      if (!dirty) {
+        if (verify_dirty) {
+          const uint8_t* old = g_packet.At(*previous);
+          uint32_t packed = 0;
+          for (const auto& run : use.runs) {
+            const uint32_t run_bytes = 16u * run.count;
+            if (std::memcmp(src + 16 * run.first, old + packed, run_bytes) != 0) {
+              if (g_const_dirty_mismatch_logged++ < 20)
+                REXLOG_INFO("[native] const dirty mismatch: bank {} run {}..{} modified outside hooked writers!", bank,
+                            run.first, run.first + run.count - 1);
+              dirty = true;
+              break;
+            }
+            packed += run_bytes;
+          }
+        }
+        if (!dirty) {
+          g_const_dirty_skips[bank]++;
+          return *previous;
+        }
       }
     }
     g_copy_bytes[1 + bank][0] += bytes;
@@ -1112,11 +1204,9 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       std::memcpy(dst + packed, src + 16 * run.first, run_bytes);
       packed += run_bytes;
     }
+    g_prev_const_epoch[bank] = g_const_epoch;
     return at;
   };
-  const ConstantUse& vs_use = ShaderConstants(vertex_shader);
-  static const ConstantUse kNoConstants{0, 0, {}, 0};
-  const ConstantUse& ps_use = pixel_shader ? ShaderConstants(pixel_shader) : kNoConstants;
   d.vs_const_count = uint16_t(vs_use.count);
   d.ps_const_count = uint16_t(ps_use.count);
   d.vs_use = &vs_use;
@@ -1590,11 +1680,16 @@ void OnCaptureSwap(uint32_t front_buffer) {
   }
   if (g_buffer_stats.frames % 300 == 299) {
     auto kb = [](uint64_t b) { return b / 300 / 1024; };
-    REXLOG_INFO("[native] capture constants per frame (KB compared / copied): fetch {}/{} vs {}/{} ps {}/{}",
+    REXLOG_INFO("[native] capture constants per frame (KB compared / copied): fetch {}/{} vs {}/{} ps {}/{} "
+                "(dirty skips vs {} ps {})",
                 kb(g_copy_bytes[0][0]), kb(g_copy_bytes[0][1]), kb(g_copy_bytes[1][0]), kb(g_copy_bytes[1][1]),
-                kb(g_copy_bytes[2][0]), kb(g_copy_bytes[2][1]));
+                kb(g_copy_bytes[2][0]), kb(g_copy_bytes[2][1]), g_const_dirty_skips[0] / 300,
+                g_const_dirty_skips[1] / 300);
     std::memset(g_copy_bytes, 0, sizeof(g_copy_bytes));
+    g_const_dirty_skips[0] = g_const_dirty_skips[1] = 0;
   }
+  g_prev_const_epoch[0] = g_prev_const_epoch[1] = 0;
+  g_prev_fetch_tex_mask = 0;
   if (++g_buffer_stats.frames % 300 == 0 && g_buffer_stats.runs) {
     REXLOG_INFO("[native] command buffers: {} known, per 300 frames {} runs ({} with nothing recorded), "
                 "{} commands replayed, {} recorded",

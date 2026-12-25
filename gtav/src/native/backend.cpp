@@ -190,7 +190,7 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, 
 // Live experiments for the clear-sky slabs (settable while running through logs/menu_set).
 REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
                     "Depth-only draws keep the bound pass's colour attachments with writes off (fewer passes)");
-REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, false, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, true, "GTAV",
                     "Draws into some of the bound pass's attachments (fewer colour targets, or no depth) keep the "
                     "pass and leave the others unwritten, instead of starting a pass with the smaller set (live)");
 REXCVAR_DEFINE_INT32(gtav_native_cube_every, 1, "GTAV",
@@ -6047,9 +6047,11 @@ struct Backend::Impl {
                   frame, d.vs_hash, d.ps_hash, d.primitive, d.count, t->width, t->height, t->msaa, int(t->format),
                   bind_count, depth ? 1 : 0, regs::Read(r, regs::RB_BLENDCONTROL0), dc);
     }
-    const RenderFramebuffer* fb_before = bound_fb;
     BindTargets(list, bind_color, bind_count, depth);
-    if (bound_fb != fb_before) ResetDrawState(kDsPipeline | kDsViewports | kDsScissor | kDsBias);  // a new render pass: rebind conservatively
+    // Vulkan preserves pipeline, viewport, scissor, and depth bias across render passes inside the
+    // same command buffer; kUserChunkBegin resets DrawState when a new chunk/command buffer starts.
+    // Removing the conservative ResetDrawState eliminates redundant vkCmdBindPipeline & dynamic state
+    // rebinds across every pass boundary (RT64 tactic).
 
     // Index data: draws without any are skipped (after their targets are bound).
     rec.index_buffer = nullptr;
