@@ -70,6 +70,8 @@ extern "C" long long gtav_ios_clear_metal_cache();  // ios_setup.mm; bytes remov
 #endif
 REXCVAR_DEFINE_BOOL(gtav_native_exact_barriers, true, "GTAV",
                     "Native renderer: no TOP_OF_PIPE / BOTTOM_OF_PIPE next to other barrier stages (MoltenVK waits less)");
+REXCVAR_DEFINE_BOOL(gtav_native_vk13, true, "GTAV",
+                    "Native renderer (Phase B): use Vulkan 1.3 dynamicRendering + synchronization2 (skip VkRenderPass/VkFramebuffer)");
 #ifdef __ANDROID__
 #define GTAV_LOAD_CLEARS_DEFAULT false  // no measured gain; walk tests showed more lighting squares with it
 #else
@@ -121,6 +123,7 @@ std::vector<uint8_t> GetVulkanPipelineCacheData(RenderDevice* device);
 extern std::atomic<uint32_t> g_statRenderPasses, g_statBarriers;  // plume-gtav.patch
 extern bool g_exactBarrierStages;
 extern bool g_clearLoadOps;
+extern bool g_enableVulkan13;
 extern std::atomic<uint32_t> g_statLoadClears, g_statClearsInPass, g_statClearsPartial;
 extern bool g_colorInputAttachments;
 }
@@ -973,6 +976,7 @@ class Renderer {
       if (preferred.empty() && name.find(REXCVAR_GET(gtav_native_device)) != std::string::npos)
         preferred = name;
     }
+    plume::g_enableVulkan13 = REXCVAR_GET(gtav_native_vk13);
     LoadPipelineCache();
     device_ = interface_->createDevice(preferred);
     if (!device_) {
