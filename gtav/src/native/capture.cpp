@@ -14,6 +14,7 @@
 #include "resource_table.h"
 #include "shaders.h"
 #include "xenos_regs.h"
+#include "../native_vk/pass_graph.h"
 
 #include <unordered_map>
 #include <vector>
@@ -1147,6 +1148,10 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   NoteDrawCoverageA2(d.streams[0].address, indexed ? d.index_address : 0, d.render_targets, d.depth_stencil);
+  {
+    const uint32_t dc = xenos_regs::Read(g_packet.arena.data() + d.regs, xenos_regs::RB_DEPTHCONTROL);
+    gtav::native_vk::PassGraphRecordDraw(d.render_targets, d.depth_stencil, d.vs_hash, d.ps_hash, (dc & 7) != 0);
+  }
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
   if (uint32_t done = be32(dev + kDevFenceDone)) {
@@ -1295,6 +1300,12 @@ void OnClear(uint32_t device, uint32_t flags, uint32_t color, float z, uint32_t 
     }
   }
   ClearCommand c{flags, color, stencil, z, g_packet.Push(Guest(device) + kRegShadowBegin, kRegShadowSize)};
+  {
+    const uint8_t* dev = Guest(device);
+    uint32_t rts[4];
+    for (int i = 0; i < 4; i++) rts[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
+    gtav::native_vk::PassGraphRecordClear(rts, be32(dev + d3d::kDevDepthStencil), flags);
+  }
   if (rect_count && rects) {
     // More rects than fit: clear their bounding box.
     const uint8_t* p = Guest(rects);
@@ -1322,6 +1333,10 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t rect, uint32_t dest_tex
   r.dest_level = level;
   r.dest_face = face;
   r.regs = g_packet.Push(Guest(device) + kRegShadowBegin, kRegShadowSize);
+  {
+    const uint8_t* dev = Guest(device);
+    gtav::native_vk::PassGraphRecordResolve(be32(dev + d3d::kDevRenderTargets), dest_texture);
+  }
   if (rect) {
     const uint8_t* p = Guest(rect);
     for (int i = 0; i < 4; i++) r.source_rect[i] = be32(p + 4 * i);
@@ -1577,6 +1592,8 @@ void OnCaptureSwap(uint32_t front_buffer) {
   }
   uint64_t frame = g_frame.fetch_add(1, std::memory_order_relaxed);
   OnResourceTableSwap(frame);
+  gtav::native_vk::PassGraphEndFrame(frame);
+  gtav::native_vk::PassGraphBeginFrame(frame + 1);
   if (g_collapse.frame_bad || g_collapse.frame_good) {
     g_collapse.streak = g_collapse.frame_bad && !g_collapse.frame_good ? g_collapse.streak + 1 : 0;
     if (g_collapse.streak == 120 && !g_collapse.requested) {

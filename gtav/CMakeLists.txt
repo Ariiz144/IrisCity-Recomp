@@ -78,6 +78,8 @@ set(GTAV_SOURCES
     src/native/d3d_probe.cpp
     src/native/d3d_hooks.cpp
     src/native/resource_table.cpp
+    src/native_vk/vk13_device.cpp
+    src/native_vk/pass_graph.cpp
     src/native/renderer.cpp
     src/native/shaders.cpp
     src/native/menu.cpp
