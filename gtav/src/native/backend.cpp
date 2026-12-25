@@ -298,6 +298,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_direct_convert, GTAV_DIRECT_CONVERT_DEFAULT, "GT
                     "instead of through a scratch buffer (write-combined memory elsewhere)");
 REXCVAR_DEFINE_BOOL(gtav_native_fragment_barriers, true, "GTAV",
                     "Native renderer: render target transitions wait at the fragment stage only");
+REXCVAR_DEFINE_BOOL(gtav_native_batch_barriers, true, "GTAV",
+                    "Native renderer (Phase B3): coalesce multi-texture layout transitions into one barrier call");
 REXCVAR_DEFINE_INT32(gtav_native_skip_resolves, 0, "GTAV",
                      "Native renderer (benchmark only, wrong images): skip colour resolve copies of at least N texels");
 REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
@@ -390,7 +392,7 @@ REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves, false, "GTAV",
 // 42.5 | 42.2, 38.8 | 39.4, 33.5 | 34.3, 31.7 | 32.8, 31.2 | 31.8 fps (GPU 27.5 | 26.6, 30.0 | 28.9,
 // 30.0 | 29.4 ms in the last three): on there. Linux (NVIDIA): 46 fewer passes a frame, fps and
 // record time within the noise (30.8 | 29.4, 26.1 | 23.6, 30.5 | 34.0, 33.2 | 31.2): left off.
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__linux__)
 #define GTAV_COPY_RESOLVES_DEFAULT true
 #else
 #define GTAV_COPY_RESOLVES_DEFAULT false
@@ -2948,8 +2950,12 @@ struct Backend::Impl {
     }
     RenderTarget& scratch = MsaaScratch(src);
     uint32_t w = std::min(t->width, 2 * src->width), h = std::min(t->height, 2 * src->height);
-    Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
-    Transition(list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+    {
+      BarrierBatch bb;
+      QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
+      QueueTransition(bb, list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+      FlushBarrierBatch(bb, list);
+    }
     RenderRect rect{0, 0, int32_t((w + 1) / 2), int32_t((h + 1) / 2)};
     list->resolveTextureRegion(scratch.texture.get(), 0, 0, src->texture.get(), &rect);
     Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
@@ -3297,6 +3303,76 @@ struct Backend::Impl {
   uint32_t msaa_draws_frames = 0;  // --gtav_native_msaa_draws countdown
   std::string seq_note;
 
+  struct BarrierBatch {
+    static constexpr uint32_t kMax = 32;
+    RenderTextureBarrier items[kMax];
+    uint32_t count = 0;
+    RenderBarrierStages stages{};
+  };
+  uint64_t stat_batched_saved = 0;
+
+  void FlushBarrierBatch(BarrierBatch& batch, RenderCommandList* list) {
+    if (!batch.count) return;
+    list->barriers(batch.stages, nullptr, 0, batch.items, batch.count);
+    if (batch.count > 1) stat_batched_saved += (batch.count - 1);
+    batch.count = 0;
+    batch.stages = {};
+    bound_fb = nullptr;  // a barrier ends the render pass; rebind before the next draw
+  }
+
+  void QueueTransition(BarrierBatch& batch, RenderCommandList* list, RenderTexture* t, RenderTextureLayout layout) {
+    if (!batch_barriers_on) {
+      Transition(list, t, layout);
+      return;
+    }
+    if (!pending_clears.empty() && layout != RenderTextureLayout::COLOR_WRITE) {
+      auto it = std::find_if(pending_clears.begin(), pending_clears.end(),
+                             [t](const auto& kv) { return kv.first->texture.get() == t; });
+      if (it != pending_clears.end()) {
+        FlushBarrierBatch(batch, list);
+        FlushClears(list, it->first);
+      }
+    }
+    const uintptr_t h = reinterpret_cast<uintptr_t>(t);
+    auto& lm = layout_memo[((h >> 6) ^ (h >> 15)) & (layout_memo.size() - 1)];
+    if (lm.gen == layout_gen && lm.tex == t && lm.layout == layout) return;
+    auto& cur = layouts[t];
+    if (cur == layout) {
+      lm = {t, layout_gen, layout};
+      return;
+    }
+    if (pass_stats) {
+      bool attached = false;
+      for (auto* c : bound_color) attached |= c && c->texture.get() == t;
+      if (bound_depth && bound_depth->texture.get() == t) attached = true;
+      static const char* names[2][12] = {};
+      static const char* kNames[12] = {"UNKNOWN", "GENERAL", "SHADER_READ", "COLOR_WRITE", "DEPTH_WRITE", "DEPTH_READ",
+                                        "COPY_SOURCE", "COPY_DEST", "RESOLVE_SOURCE", "RESOLVE_DEST", "PRESENT", "?"};
+      uint32_t li = std::min(uint32_t(layout), 11u);
+      static std::string storage[2][12];
+      if (!names[attached][li]) {
+        storage[attached][li] = std::string(attached ? "barrier on attachment -> " : "barrier on other texture -> ") + kNames[li];
+        names[attached][li] = storage[attached][li].c_str();
+      }
+      if (bound_fb) pass_end = names[attached][li];
+    }
+    for (uint32_t i = 0; i < batch.count; i++) {
+      if (batch.items[i].texture == t) {
+        FlushBarrierBatch(batch, list);
+        break;
+      }
+    }
+    if (batch.count == BarrierBatch::kMax) FlushBarrierBatch(batch, list);
+    const bool attachment = layout == RenderTextureLayout::COLOR_WRITE || layout == RenderTextureLayout::DEPTH_WRITE;
+    const RenderBarrierStages st = attachment && fragment_barriers
+                                       ? RenderBarrierStages(RenderBarrierStage::FRAGMENT)
+                                       : (RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY);
+    batch.stages |= st;
+    batch.items[batch.count++] = RenderTextureBarrier(t, layout);
+    cur = layout;
+    lm = {t, layout_gen, layout};
+  }
+
   void Transition(RenderCommandList* list, RenderTexture* t, RenderTextureLayout layout) {
     if (!pending_clears.empty() && layout != RenderTextureLayout::COLOR_WRITE) FlushClearsOf(list, t);
     const uintptr_t h = reinterpret_cast<uintptr_t>(t);
@@ -3349,6 +3425,7 @@ struct Backend::Impl {
 #endif
 
   bool fragment_barriers = true;  // --gtav_native_fragment_barriers (live)
+  bool batch_barriers_on = true;  // --gtav_native_batch_barriers (live)
 
   bool Init(RenderDevice* dev) {
     device = dev;
@@ -4242,8 +4319,12 @@ struct Backend::Impl {
       }
       else PassBegin(fmt::format("{}{}", same_targets ? "RESTART after " : "new targets after ", pass_end).c_str());
     }
-    for (uint32_t i = 0; i < count; i++) Transition(list, color[i]->texture.get(), RenderTextureLayout::COLOR_WRITE);
-    if (depth) Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_WRITE);
+    {
+      BarrierBatch bb;
+      for (uint32_t i = 0; i < count; i++) QueueTransition(bb, list, color[i]->texture.get(), RenderTextureLayout::COLOR_WRITE);
+      if (depth) QueueTransition(bb, list, depth->texture.get(), RenderTextureLayout::DEPTH_WRITE);
+      FlushBarrierBatch(bb, list);
+    }
     uint64_t key = depth ? uint64_t(uintptr_t(depth->texture.get())) : 0;
     const RenderTexture* attachments[4] = {};
     for (uint32_t i = 0; i < count; i++) {
@@ -5627,8 +5708,10 @@ struct Backend::Impl {
     // would do (an attachment or copy since then changed the layout: Adreno sampled garbage, the
     // 16x16 squares on the S23 FE).
     auto rebind = [&](const BlockMemo& b) {
+      BarrierBatch bb;
       for (uint32_t m = b.tex_mask; m; m &= m - 1)
-        Transition(list, b.tex[std::countr_zero(m)], RenderTextureLayout::SHADER_READ);
+        QueueTransition(bb, list, b.tex[std::countr_zero(m)], RenderTextureLayout::SHADER_READ);
+      FlushBarrierBatch(bb, list);
     };
     const uint32_t* slots = nullptr;
     if (fetch_cached) {
@@ -5667,6 +5750,7 @@ struct Backend::Impl {
     std::array<RenderTexture*, 32> slot_tex{};
     uint32_t* sc = nullptr;
     if (!fetch_cached) slots = sc = NewSlotBlock();
+    BarrierBatch slot_bb;
     for (uint32_t slot = 0; slot < 32 && !fetch_cached; slot++) {
       sc[0 * 32 + slot] = kNull2D;
       sc[1 * 32 + slot] = kNull3D;
@@ -5694,12 +5778,13 @@ struct Backend::Impl {
         sc[memo.dim * 32 + slot] = memo.descriptor;
         sc[96 + slot] = memo.sampler;
         if (memo.tex) {
-          Transition(list, memo.tex, RenderTextureLayout::SHADER_READ);
+          QueueTransition(slot_bb, list, memo.tex, RenderTextureLayout::SHADER_READ);
           slot_tex[slot] = memo.tex;
           slot_tex_mask |= 1u << slot;
         }
         continue;
       }
+      FlushBarrierBatch(slot_bb, list);  // TextureDescriptor may emit copies/clears
       RenderTexture* resolved_tex = nullptr;
       descriptor = TextureDescriptor(list, words, &dim, &resolved_tex);
       const bool memoizable = resolved_tex != kUnmemoizable;
@@ -5725,6 +5810,7 @@ struct Backend::Impl {
         memo.generation = 0;  // a per-call view: never reused
       }
     }
+    FlushBarrierBatch(slot_bb, list);
     if (!fetch_cached && prof.on)
       tprof.descriptor_ms +=
           8 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slots_start).count();
@@ -6855,8 +6941,12 @@ struct Backend::Impl {
       dst.descriptor = AllocDescriptor();
       texture_set->setTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
     }
-    Transition(list, src->texture.get(), RenderTextureLayout::DEPTH_READ);
-    Transition(list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
+    {
+      BarrierBatch bb;
+      QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::DEPTH_READ);
+      QueueTransition(bb, list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
+      FlushBarrierBatch(bb, list);
+    }
     list->setFramebuffer(dst.framebuffer.get());
     PassBegin("depth resolve copy");
     PassStamp(list, "depth resolve copy");
@@ -7252,14 +7342,18 @@ struct Backend::Impl {
     list->setFramebuffer(nullptr);
     bound_fb = nullptr;
     bool any_copy = false, any_compute = false;
-    for (const auto& p : pending_writebacks) {
-      if (p.g.mode == 4) {
-        any_copy = true;
-        Transition(list, p.r->texture.get(), RenderTextureLayout::COPY_SOURCE);
-      } else {
-        any_compute = true;
-        Transition(list, p.r->texture.get(), RenderTextureLayout::SHADER_READ);
+    {
+      BarrierBatch bb;
+      for (const auto& p : pending_writebacks) {
+        if (p.g.mode == 4) {
+          any_copy = true;
+          QueueTransition(bb, list, p.r->texture.get(), RenderTextureLayout::COPY_SOURCE);
+        } else {
+          any_compute = true;
+          QueueTransition(bb, list, p.r->texture.get(), RenderTextureLayout::SHADER_READ);
+        }
       }
+      FlushBarrierBatch(bb, list);
     }
     if (any_copy) {
       list->barriers(RenderBarrierStage::COPY,
@@ -7460,8 +7554,13 @@ struct Backend::Impl {
                       uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t px, uint32_t py, float scale,
                       uint32_t mode) {
     InvalidateDrawState();
-    if (src_descriptor == src->descriptor) Transition(list, src->texture.get(), RenderTextureLayout::SHADER_READ);
-    Transition(list, dst.texture.get(), RenderTextureLayout::GENERAL);
+    {
+      BarrierBatch bb;
+      if (src_descriptor == src->descriptor)
+        QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::SHADER_READ);
+      QueueTransition(bb, list, dst.texture.get(), RenderTextureLayout::GENERAL);
+      FlushBarrierBatch(bb, list);
+    }
     pass_end = "compute resolve";
     list->setFramebuffer(nullptr);
     PassStamp(list, "compute resolve");
@@ -7722,8 +7821,12 @@ struct Backend::Impl {
     uint32_t src_descriptor = src->descriptor;
     if (shader_copy && !depth_resolve && src->msaa) {
       RenderTarget& scratch = MsaaScratch(src);
-      Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
-      Transition(list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+      {
+        BarrierBatch bb;
+        QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
+        QueueTransition(bb, list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+        FlushBarrierBatch(bb, list);
+      }
       const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
                     sy2 = Sc(int32_t(y2), s);
       const int32_t mw = int32_t(Sz(src->width, s)), mh = int32_t(Sz(src->height, s));
@@ -7772,8 +7875,12 @@ struct Backend::Impl {
       const int32_t w = std::min({sx2 - sx1, src_w - sx1, dst_w - spx}),
                     h = std::min({sy2 - sy1, src_h - sy1, dst_h - spy});
       if (w > 0 && h > 0) {
-        Transition(list, src->texture.get(), RenderTextureLayout::COPY_SOURCE);
-        Transition(list, dst.texture.get(), RenderTextureLayout::COPY_DEST);
+        {
+          BarrierBatch bb;
+          QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::COPY_SOURCE);
+          QueueTransition(bb, list, dst.texture.get(), RenderTextureLayout::COPY_DEST);
+          FlushBarrierBatch(bb, list);
+        }
         if (pass_times) PassStamp(list, fmt::format("resolve image copy {}x{}", x2 - x1, y2 - y1));
         pass_end = "resolve copy";
         RenderBox box{sx1, sy1, sx1 + w, sy1 + h, 0, 1};
@@ -7783,10 +7890,14 @@ struct Backend::Impl {
         stat_copy_resolves++;
       }
     } else if (shader_copy) {
-      if (src_descriptor == src->descriptor)
-        Transition(list, src->texture.get(),
-                 depth_resolve ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ);
-      Transition(list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
+      {
+        BarrierBatch bb;
+        if (src_descriptor == src->descriptor)
+          QueueTransition(bb, list, src->texture.get(),
+                          depth_resolve ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ);
+        QueueTransition(bb, list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
+        FlushBarrierBatch(bb, list);
+      }
       // A copy over the whole destination need not load its old contents first.
       const bool whole = px == 0 && py == 0 && x2 - x1 >= dw && y2 - y1 >= dh && rc.dest_face == 0 &&
                          rc.dest_level == 0 && dst.discard_framebuffer && REXCVAR_GET(gtav_native_resolve_discard);
@@ -7826,8 +7937,12 @@ struct Backend::Impl {
         list->drawInstanced(3, 1, 0, 0);
       }
     } else if (src->msaa) {
-      Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
-      Transition(list, dst.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+      {
+        BarrierBatch bb;
+        QueueTransition(bb, list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
+        QueueTransition(bb, list, dst.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+        FlushBarrierBatch(bb, list);
+      }
       const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
                     sy2 = Sc(int32_t(y2), s), spx = Sc(int32_t(px), s), spy = Sc(int32_t(py), s);
       const int32_t mw = int32_t(Sz(src->width, s)), mh = int32_t(Sz(src->height, s));
@@ -8163,6 +8278,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       s.stat_compute_resolves = 0;
       if (s.stat_copy_resolves) REXLOG_INFO("[native]   resolves as image copies per frame: {:.1f}", s.stat_copy_resolves / n);
       s.stat_copy_resolves = 0;
+      if (s.stat_batched_saved)
+        REXLOG_INFO("[native]   barrier batches (Phase B3): {:.1f} barrier calls merged per frame", s.stat_batched_saved / n);
+      s.stat_batched_saved = 0;
       if (s.kept_targets) REXLOG_INFO("[native]   draws that kept the bound pass's larger target set per frame: {:.1f}", s.kept_targets / n);
       s.kept_targets = 0;
       if (s.cube_skipped) REXLOG_INFO("[native]   reflection cube draws passed over per frame: {:.1f}", s.cube_skipped / n);
@@ -8263,6 +8381,7 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->defer_clears = REXCVAR_GET(gtav_native_defer_clears);
   impl_->use_fetch_resolves = REXCVAR_GET(gtav_native_fetch_resolves);
   impl_->fragment_barriers = REXCVAR_GET(gtav_native_fragment_barriers);
+  impl_->batch_barriers_on = REXCVAR_GET(gtav_native_batch_barriers);
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
   impl_->SwapFrameState(impl_->parked[slot]);
 }
