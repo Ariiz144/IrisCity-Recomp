@@ -3333,6 +3333,80 @@ struct Backend::Impl {
     bound_fb = nullptr;  // a barrier ends the render pass; rebind before the next draw
   }
 
+  // Batches multiple texture transitions that share barrier stages into a single vkCmdPipelineBarrier,
+  // avoiding repeated endActiveRenderPass() and redundant pipeline stalls (RT64 tactic).
+  void TransitionBatch(RenderCommandList* list, RenderTexture* const* textures, const RenderTextureLayout* target,
+                       uint32_t count, RenderBarrierStages stages) {
+    if (!count) return;
+    if (!pending_clears.empty()) {
+      for (uint32_t i = 0; i < count; i++)
+        if (target[i] != RenderTextureLayout::COLOR_WRITE) FlushClearsOf(list, textures[i]);
+    }
+    RenderTextureBarrier barriers[32];
+    RenderTexture* touched[32];
+    RenderTextureLayout new_layouts[32];
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < count; i++) {
+      RenderTexture* t = textures[i];
+      const RenderTextureLayout layout = target[i];
+      const uintptr_t h = reinterpret_cast<uintptr_t>(t);
+      auto& lm = layout_memo[((h >> 6) ^ (h >> 15)) & (layout_memo.size() - 1)];
+      if (lm.gen == layout_gen && lm.tex == t && lm.layout == layout) continue;
+      bool dup = false;
+      for (uint32_t j = 0; j < nb; j++) {
+        if (touched[j] == t && new_layouts[j] == layout) {
+          dup = true;
+          break;
+        }
+        if (touched[j] == t) {
+          // Conflicting transition on the same texture: flush earlier batch first to preserve order.
+          list->barriers(stages, nullptr, 0, barriers, nb);
+          bound_fb = nullptr;
+          nb = 0;
+          break;
+        }
+      }
+      if (dup) continue;
+      auto& cur = layouts[t];
+      if (cur == layout) {
+        lm = {t, layout_gen, layout};
+        continue;
+      }
+      if (pass_stats && bound_fb) {
+        bool attached = false;
+        for (auto* c : bound_color) attached |= c && c->texture.get() == t;
+        if (bound_depth && bound_depth->texture.get() == t) attached = true;
+        static const char* names[2][12] = {};
+        static const char* kNames[12] = {"UNKNOWN", "GENERAL", "SHADER_READ", "COLOR_WRITE", "DEPTH_WRITE",
+                                         "DEPTH_READ", "COPY_SOURCE", "COPY_DEST", "RESOLVE_SOURCE", "RESOLVE_DEST",
+                                         "PRESENT", "?"};
+        uint32_t li = std::min(uint32_t(layout), 11u);
+        static std::string storage[2][12];
+        if (!names[attached][li]) {
+          storage[attached][li] =
+              std::string(attached ? "barrier on attachment -> " : "barrier on other texture -> ") + kNames[li];
+          names[attached][li] = storage[attached][li].c_str();
+        }
+        pass_end = names[attached][li];
+      }
+      barriers[nb] = RenderTextureBarrier(t, layout);
+      touched[nb] = t;
+      new_layouts[nb] = layout;
+      nb++;
+      cur = layout;
+      lm = {t, layout_gen, layout};
+      if (nb == 32) {
+        list->barriers(stages, nullptr, 0, barriers, nb);
+        bound_fb = nullptr;
+        nb = 0;
+      }
+    }
+    if (nb) {
+      list->barriers(stages, nullptr, 0, barriers, nb);
+      bound_fb = nullptr;
+    }
+  }
+
 #if GTAV_MOBILE
   RenderDescriptorSet* ConstantSetImpl(const RenderBuffer* vs, const RenderBuffer* ps, const RenderBuffer* shared) {
     auto key = std::make_tuple(vs, ps, shared);
@@ -3357,6 +3431,8 @@ struct Backend::Impl {
     if (rs != 1.0f) REXLOG_INFO("[native] render scale {:.3f} (full-width targets)", rs);
     upload.device = dev;
     buffer_slabs.device = dev;
+    // Pre-warm one 16 MB slab arena so the first open-world frame doesn't stall on allocation.
+    if (BufferSlice warm = buffer_slabs.Alloc(BufferSlabPool::kMinClass)) buffer_slabs.Free(warm);
     for (auto& p : parked) p.upload.device = dev;
     RenderDescriptorSetBuilder set;
     set.begin();
@@ -4242,8 +4318,22 @@ struct Backend::Impl {
       }
       else PassBegin(fmt::format("{}{}", same_targets ? "RESTART after " : "new targets after ", pass_end).c_str());
     }
-    for (uint32_t i = 0; i < count; i++) Transition(list, color[i]->texture.get(), RenderTextureLayout::COLOR_WRITE);
-    if (depth) Transition(list, depth->texture.get(), RenderTextureLayout::DEPTH_WRITE);
+    {
+      RenderTexture* att_tex[5];
+      RenderTextureLayout att_lay[5];
+      uint32_t att_n = 0;
+      for (uint32_t i = 0; i < count; i++) {
+        att_tex[att_n] = color[i]->texture.get();
+        att_lay[att_n++] = RenderTextureLayout::COLOR_WRITE;
+      }
+      if (depth) {
+        att_tex[att_n] = depth->texture.get();
+        att_lay[att_n++] = RenderTextureLayout::DEPTH_WRITE;
+      }
+      TransitionBatch(list, att_tex, att_lay, att_n,
+                      fragment_barriers ? RenderBarrierStage::FRAGMENT
+                                        : RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY);
+    }
     uint64_t key = depth ? uint64_t(uintptr_t(depth->texture.get())) : 0;
     const RenderTexture* attachments[4] = {};
     for (uint32_t i = 0; i < count; i++) {
@@ -4906,7 +4996,17 @@ struct Backend::Impl {
         if ((w0 & 3) == 2 && (w1 & ~0xFFFu)) n.tex[k++] = w1 & ~0xFFFu;
       }
       if (d.vs_consts) {
+        alignas(16) uint8_t unpacked[kAluSize];
         const uint8_t* c = f.At(d.vs_consts);
+        if (d.vs_use) {
+          std::memset(unpacked, 0, sizeof(unpacked));
+          uint32_t packed = 0;
+          for (const auto& run : d.vs_use->runs) {
+            std::memcpy(unpacked + run.first * 16, c + packed, run.count * 16);
+            packed += run.count * 16;
+          }
+          c = unpacked;
+        }
         for (uint32_t i = 0; i < 48; i++) {
           uint32_t w = be32(c + 4 * i);
           std::memcpy(&n.vsc[i], &w, 4);
@@ -5366,7 +5466,19 @@ struct Backend::Impl {
     dump_draws.push_back(uint32_t(d.ps_ucode_hash >> 32));
     const size_t at = dump_draws.size();
     dump_draws.resize(at + 2048);
-    const uint8_t *vsrc = f.At(d.vs_consts), *psrc = f.At(d.ps_consts);
+    alignas(16) uint8_t v_unpack[kAluSize], p_unpack[kAluSize];
+    auto unpack = [](const uint8_t* src, const ConstantUse* use, uint8_t* dst) -> const uint8_t* {
+      if (!src || !use) return src;
+      std::memset(dst, 0, kAluSize);
+      uint32_t packed = 0;
+      for (const auto& run : use->runs) {
+        std::memcpy(dst + run.first * 16, src + packed, run.count * 16);
+        packed += run.count * 16;
+      }
+      return dst;
+    };
+    const uint8_t* vsrc = d.vs_consts ? unpack(f.At(d.vs_consts), d.vs_use, v_unpack) : (std::memset(v_unpack, 0, kAluSize), v_unpack);
+    const uint8_t* psrc = d.ps_consts ? unpack(f.At(d.ps_consts), d.ps_use, p_unpack) : (std::memset(p_unpack, 0, kAluSize), p_unpack);
     for (uint32_t i = 0; i < 1024; i++) {
       dump_draws[at + i] = be32(vsrc + 4 * i);
       dump_draws[at + 1024 + i] = be32(psrc + 4 * i);
@@ -5627,8 +5739,14 @@ struct Backend::Impl {
     // would do (an attachment or copy since then changed the layout: Adreno sampled garbage, the
     // 16x16 squares on the S23 FE).
     auto rebind = [&](const BlockMemo& b) {
-      for (uint32_t m = b.tex_mask; m; m &= m - 1)
-        Transition(list, b.tex[std::countr_zero(m)], RenderTextureLayout::SHADER_READ);
+      RenderTexture* batch_t[32];
+      RenderTextureLayout batch_l[32];
+      uint32_t bn = 0;
+      for (uint32_t m = b.tex_mask; m; m &= m - 1) {
+        batch_t[bn] = b.tex[std::countr_zero(m)];
+        batch_l[bn++] = RenderTextureLayout::SHADER_READ;
+      }
+      TransitionBatch(list, batch_t, batch_l, bn, RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY);
     };
     const uint32_t* slots = nullptr;
     if (fetch_cached) {
@@ -5667,6 +5785,15 @@ struct Backend::Impl {
     std::array<RenderTexture*, 32> slot_tex{};
     uint32_t* sc = nullptr;
     if (!fetch_cached) slots = sc = NewSlotBlock();
+    RenderTexture* slot_batch_t[32];
+    RenderTextureLayout slot_batch_l[32];
+    uint32_t slot_batch_n = 0;
+    auto flush_slot_barriers = [&] {
+      if (!slot_batch_n) return;
+      TransitionBatch(list, slot_batch_t, slot_batch_l, slot_batch_n,
+                      RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY);
+      slot_batch_n = 0;
+    };
     for (uint32_t slot = 0; slot < 32 && !fetch_cached; slot++) {
       sc[0 * 32 + slot] = kNull2D;
       sc[1 * 32 + slot] = kNull3D;
@@ -5694,12 +5821,14 @@ struct Backend::Impl {
         sc[memo.dim * 32 + slot] = memo.descriptor;
         sc[96 + slot] = memo.sampler;
         if (memo.tex) {
-          Transition(list, memo.tex, RenderTextureLayout::SHADER_READ);
+          slot_batch_t[slot_batch_n] = memo.tex;
+          slot_batch_l[slot_batch_n++] = RenderTextureLayout::SHADER_READ;
           slot_tex[slot] = memo.tex;
           slot_tex_mask |= 1u << slot;
         }
         continue;
       }
+      flush_slot_barriers();
       RenderTexture* resolved_tex = nullptr;
       descriptor = TextureDescriptor(list, words, &dim, &resolved_tex);
       const bool memoizable = resolved_tex != kUnmemoizable;
@@ -5725,6 +5854,7 @@ struct Backend::Impl {
         memo.generation = 0;  // a per-call view: never reused
       }
     }
+    flush_slot_barriers();
     if (!fetch_cached && prof.on)
       tprof.descriptor_ms +=
           8 * std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slots_start).count();
@@ -6004,15 +6134,21 @@ struct Backend::Impl {
 
   // The guest's ALU constants, byte-swapped into upload memory. Only the registers the shader
   // reads (`use`, all when null) are swapped: the rest of the block is undefined.
+  // Packed layout: `src` stores runs back-to-back (use->packed_size bytes).
   GTAV_SWAP16_TARGET UploadAllocation ConstantUpload(RecordContext& rc, const uint8_t* src, uint32_t offset,
                                                     const ConstantUse* use, LastConstants& last) {
     if (last.valid && last.offset == offset && (last.use == use || !last.use)) return last.gpu;
     auto a = ContextUpload(rc, kAluSize);
-    auto run = [&](uint32_t first, uint32_t count) { SwapWords(a.cpu + first * 16, src + first * 16, count * 16); };
-    if (use)
-      for (const auto& r : use->runs) run(r.first, r.count);
-    else
-      run(0, 256);
+    if (use) {
+      uint32_t packed = 0;
+      for (const auto& r : use->runs) {
+        const uint32_t bytes = uint32_t(r.count) * 16u;
+        SwapWords(a.cpu + r.first * 16, src + packed, bytes);
+        packed += bytes;
+      }
+    } else {
+      SwapWords(a.cpu, src, kAluSize);
+    }
     last.offset = offset;
     last.use = use;
     last.gpu = a;
@@ -8038,14 +8174,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     prefetch_lines(f.At(n.regs), kRegShadowSize);
     auto consts = [&](uint32_t at, const ConstantUse* use) {
       const uint8_t* p = f.At(at);
-      uint32_t budget = 1024;  // the first KB of what the shader reads
-      if (!use) return prefetch_lines(p, budget);
-      for (const auto& r : use->runs) {
-        uint32_t bytes = std::min<uint32_t>(uint32_t(r.count) * 16u, budget);
-        prefetch_lines(p + uint32_t(r.first) * 16u, bytes);
-        budget -= bytes;
-        if (!budget) break;
-      }
+      const uint32_t bytes = std::min<uint32_t>(1024u, use ? use->packed_size : kAluSize);
+      prefetch_lines(p, bytes);
     };
     consts(n.vs_consts, n.vs_use);
     consts(n.ps_consts, n.ps_use);

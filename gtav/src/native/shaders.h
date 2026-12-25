@@ -21,6 +21,7 @@ struct ConstantUse {
     uint16_t first, count;
   };
   uint32_t count = 256;
+  uint32_t packed_size = 256 * 16;  // sum of 16 * run.count (packed arena layout)
   std::vector<Run> runs{{0, 256}};
   uint32_t texture_mask = ~0u;  // texture fetch constants (slots 0-31) the shader samples; all = unknown
 };

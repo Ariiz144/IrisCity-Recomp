@@ -1064,39 +1064,58 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.fetch = push_or_share(dev + d3d::kDevFetchConstants, kFetchSize, prev ? &prev->fetch : nullptr, 0);
   FlushInlineConstants();
   // Constants the D3D shadow does not hold yet (written by inline PM4 packets) are patched in.
+  // Stored tightly packed in the arena (runs back-to-back, use.packed_size bytes total) instead of
+  // sparse 4 KB kAluSize holes to avoid ~20 MB/frame of L3 cache pollution on the i5-1135G7.
   auto push_constants = [&](uint32_t bank, const uint8_t* shadow, const ConstantUse& use,
                             const ConstantUse* prev_use, const uint32_t* previous) {
-    uint32_t bytes = 0;
-    for (const auto& run : use.runs) bytes += 16 * run.count;
+    const uint32_t bytes = use.packed_size;
     if (!bytes) return 0u;
     const uint8_t* src = shadow;
     alignas(16) uint8_t patched[kAluSize];
     if (g_inline_consts.any) {
-      for (const auto& run : use.runs) std::memcpy(patched + 16 * run.first, shadow + 16 * run.first, 16 * run.count);
+      bool any_patched = false;
       for (const auto& run : use.runs)
         for (uint32_t i = run.first; i < uint32_t(run.first + run.count); i++)
-          if (g_inline_consts.valid[bank][i]) std::memcpy(patched + 16 * i, g_inline_consts.data[bank][i], 16);
-      src = patched;
+          if (g_inline_consts.valid[bank][i]) {
+            any_patched = true;
+            break;
+          }
+      if (any_patched) {
+        for (const auto& run : use.runs) std::memcpy(patched + 16 * run.first, shadow + 16 * run.first, 16 * run.count);
+        for (const auto& run : use.runs)
+          for (uint32_t i = run.first; i < uint32_t(run.first + run.count); i++)
+            if (g_inline_consts.valid[bank][i]) std::memcpy(patched + 16 * i, g_inline_consts.data[bank][i], 16);
+        src = patched;
+      }
     }
     g_copy_bytes[1 + bank][0] += bytes;
     if (previous && prev_use == &use) {
       const uint8_t* old = g_packet.At(*previous);
       bool same = true;
-      for (const auto& run : use.runs)
-        if (std::memcmp(src + 16 * run.first, old + 16 * run.first, 16 * run.count) != 0) {
+      uint32_t packed = 0;
+      for (const auto& run : use.runs) {
+        const uint32_t run_bytes = 16u * run.count;
+        if (std::memcmp(src + 16 * run.first, old + packed, run_bytes) != 0) {
           same = false;
           break;
         }
+        packed += run_bytes;
+      }
       if (same) return *previous;
     }
     g_copy_bytes[1 + bank][1] += bytes;
-    uint32_t at = uint32_t(g_packet.arena.size());
-    uint8_t* dst = g_packet.arena.Grow(kAluSize);
-    for (const auto& run : use.runs) std::memcpy(dst + 16 * run.first, src + 16 * run.first, 16 * run.count);
+    const uint32_t at = uint32_t(g_packet.arena.size());
+    uint8_t* dst = g_packet.arena.Grow(bytes);
+    uint32_t packed = 0;
+    for (const auto& run : use.runs) {
+      const uint32_t run_bytes = 16u * run.count;
+      std::memcpy(dst + packed, src + 16 * run.first, run_bytes);
+      packed += run_bytes;
+    }
     return at;
   };
   const ConstantUse& vs_use = ShaderConstants(vertex_shader);
-  static const ConstantUse kNoConstants{0, {}, 0};
+  static const ConstantUse kNoConstants{0, 0, {}, 0};
   const ConstantUse& ps_use = pixel_shader ? ShaderConstants(pixel_shader) : kNoConstants;
   d.vs_const_count = uint16_t(vs_use.count);
   d.ps_const_count = uint16_t(ps_use.count);
@@ -1109,8 +1128,18 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   // --gtav_native_dump_on_collapse: wind-animated tree leaf draws (VS AF15EF63) whose
   // _globalEntityScale (c232) has z = 0 collapse to a point (black tree "orbs"). OnCaptureSwap
   // requests a frame dump once that lasts (to compare with the emulator in shadow mode).
-  if (REXCVAR_GET(gtav_native_dump_on_collapse) && d.vs_hash == 0xAF15EF63BB4B093Full)
-    (be32(g_packet.At(d.vs_consts) + 232 * 16 + 8) == 0 ? g_collapse.frame_bad : g_collapse.frame_good) = true;
+  if (REXCVAR_GET(gtav_native_dump_on_collapse) && d.vs_hash == 0xAF15EF63BB4B093Full && d.vs_consts) {
+    uint32_t z = 0, packed = 0;
+    const uint8_t* base = g_packet.At(d.vs_consts);
+    for (const auto& run : vs_use.runs) {
+      if (232u >= run.first && 232u < uint32_t(run.first + run.count)) {
+        z = be32(base + packed + (232u - run.first) * 16 + 8);
+        break;
+      }
+      packed += 16u * run.count;
+    }
+    (z == 0 ? g_collapse.frame_bad : g_collapse.frame_good) = true;
+  }
   // The device's own field, as DrawIndexedVertices reads it: SetIndices (83806E70) is not the
   // only writer, so the hooked value can be stale.
   uint32_t index_buffer = be32(dev + d3d::kDevIndexBuffer);
@@ -1451,8 +1480,8 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
       DrawCommand d = src.draws[c.index];
       d.regs = blob(d.regs, kRegShadowSize);
       d.fetch = blob(d.fetch, kFetchSize);
-      d.vs_consts = blob(d.vs_consts, kAluSize);
-      d.ps_consts = blob(d.ps_consts, kAluSize);
+      d.vs_consts = d.vs_use ? blob(d.vs_consts, d.vs_use->packed_size) : blob(d.vs_consts, kAluSize);
+      d.ps_consts = d.ps_use ? blob(d.ps_consts, d.ps_use->packed_size) : blob(d.ps_consts, kAluSize);
       if (d.inline_size) d.inline_vertices = blob(d.inline_vertices, d.inline_size);
       if (d.inline_index_size) d.inline_indices = blob(d.inline_indices, d.inline_index_size);
       d.snap_vertices = 0;
