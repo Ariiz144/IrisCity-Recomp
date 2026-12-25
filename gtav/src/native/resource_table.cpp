@@ -6,7 +6,9 @@
 
 #include <array>
 #include <atomic>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace gtav::native {
@@ -129,6 +131,23 @@ void OnResourceTableSwap(uint64_t frame) {
               pct(g_stats.ds_hit, g_stats.ds_miss),
               pct(g_stats.rt_match, g_stats.rt_mismatch),
               pct(g_stats.ds_match, g_stats.ds_mismatch));
+  {
+    std::ifstream st("/proc/self/status");
+    std::string line, rss = "?", anon = "?", file = "?", shmem = "?";
+    auto val = [](const std::string& l) {
+      size_t p = l.find_first_of("0123456789");
+      return p == std::string::npos ? std::string("?") : l.substr(p);
+    };
+    while (std::getline(st, line)) {
+      if (line.rfind("VmRSS:", 0) == 0) rss = val(line);
+      else if (line.rfind("RssAnon:", 0) == 0) anon = val(line);
+      else if (line.rfind("RssFile:", 0) == 0) file = val(line);
+      else if (line.rfind("RssShmem:", 0) == 0) shmem = val(line);
+    }
+    REXLOG_INFO("[mem] f={} VmRSS=[{}] Anon=[{}] File=[{}] Shmem=[{}] (tables: by_obj={} phys_vb={} phys_ib={} phys_tex={})",
+                frame, rss, anon, file, shmem, g_by_obj.size(), g_phys_count[1].size(), g_phys_count[2].size(),
+                g_phys_count[3].size());
+  }
   g_stats = {};
 }
 

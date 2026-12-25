@@ -70,7 +70,7 @@ extern "C" long long gtav_ios_clear_metal_cache();  // ios_setup.mm; bytes remov
 #endif
 REXCVAR_DEFINE_BOOL(gtav_native_exact_barriers, true, "GTAV",
                     "Native renderer: no TOP_OF_PIPE / BOTTOM_OF_PIPE next to other barrier stages (MoltenVK waits less)");
-REXCVAR_DEFINE_BOOL(gtav_native_vk13, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_vk13, false, "GTAV",
                     "Native renderer (Phase B): use Vulkan 1.3 dynamicRendering + synchronization2 (skip VkRenderPass/VkFramebuffer)");
 #ifdef __ANDROID__
 #define GTAV_LOAD_CLEARS_DEFAULT false  // no measured gain; walk tests showed more lighting squares with it
