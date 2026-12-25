@@ -24,6 +24,21 @@ constexpr uint32_t kSetPendingRenderStates = 0x83818300; // 1.00
 constexpr uint32_t kSetScissorRect = 0x838072C8;         // 1.00
 constexpr uint32_t kSetViewport = 0x8380DC68;            // 0.54, unconfirmed
 
+// Phase A2 verified TU27 XDK + RAGE streaming resource lifecycle entry points.
+constexpr uint32_t kSetRenderTarget = 0x83807660;        // (dev, index, surface)
+constexpr uint32_t kSetDepthStencilSurface = 0x838079F0; // (dev, surface)
+constexpr uint32_t kCreateTexture = 0x8380A598;          // (...) -> D3DBaseTexture* (52B header)
+constexpr uint32_t kCreateSurface = 0x8380A6B8;          // (...) -> D3DSurface* (48B header)
+constexpr uint32_t kResourceRelease = 0x8380FA70;        // (res) -> new refcount
+constexpr uint32_t kGrcVbCtor = 0x832C7F40;              // grcVertexBufferXenon ctor (this+28 -> vb)
+constexpr uint32_t kGrcVbPlace = 0x832C7EA8;             // grcVertexBufferXenon(datResource&)
+constexpr uint32_t kGrcVbDtor = 0x832C0928;              // ~grcVertexBufferXenon()
+constexpr uint32_t kGrcIbCtor = 0x832ECE98;              // grcIndexBufferXenon ctor (this+12 -> ib)
+constexpr uint32_t kGrcIbPlace = 0x832ECF60;             // grcIndexBufferXenon(datResource&)
+constexpr uint32_t kGrcIbDtor = 0x832ED020;              // ~grcIndexBufferXenon(flags)
+constexpr uint32_t kGrcTexPlace = 0x832EBBC8;            // grcTextureXenon(datResource&) (this+52 -> tex)
+constexpr uint32_t kGrcTexDtor = 0x832EB548;             // ~grcTextureXenon(flags)
+
 // D3D::CDevice layout (offsets shared with Skate 3's XDK).
 constexpr uint32_t kDevFetchConstants = 0x480;  // 32 x 6 dwords (xe_gpu_texture_fetch_t)
 constexpr uint32_t kDevVsConstants = 1920;      // ALU constant shadow, bank 0x4000

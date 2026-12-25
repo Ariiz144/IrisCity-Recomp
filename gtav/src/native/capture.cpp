@@ -11,6 +11,7 @@
 #include "frame.h"
 #include "paths.h"
 #include "renderer.h"
+#include "resource_table.h"
 #include "shaders.h"
 #include "xenos_regs.h"
 
@@ -1145,6 +1146,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   }
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
+  NoteDrawCoverageA2(d.streams[0].address, indexed ? d.index_address : 0, d.render_targets, d.depth_stencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
   if (uint32_t done = be32(dev + kDevFenceDone)) {
@@ -1574,6 +1576,7 @@ void OnCaptureSwap(uint32_t front_buffer) {
     g_buffer_stats = {0, 0, 0, 0, g_buffer_stats.frames};
   }
   uint64_t frame = g_frame.fetch_add(1, std::memory_order_relaxed);
+  OnResourceTableSwap(frame);
   if (g_collapse.frame_bad || g_collapse.frame_good) {
     g_collapse.streak = g_collapse.frame_bad && !g_collapse.frame_good ? g_collapse.streak + 1 : 0;
     if (g_collapse.streak == 120 && !g_collapse.requested) {
