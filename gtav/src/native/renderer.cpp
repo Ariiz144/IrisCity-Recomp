@@ -1251,53 +1251,77 @@ class Renderer {
   void FlickerAnalyze(uint32_t slot) {
     if (!flick_pending_[slot]) return;
     flick_pending_[slot] = false;
-    constexpr uint32_t kGw = 160, kGh = 90, kStep = kShotW / kGw;
+    // Upgraded flicker catcher: 320x180 RGB grid (4x denser than before, catches thin spikes),
+    // max-channel RGB delta (catches colored flashes), tolerates dropped frames/hitches (span<=4),
+    // and catches both 1-frame (A-B-A) spikes and whole-screen luma flashes.
+    constexpr uint32_t kGw = 320, kGh = 180, kStep = kShotW / kGw;
     const uint8_t* px = static_cast<const uint8_t*>(flick_rb_[slot]->map());
-    std::vector<uint8_t> grid(kGw * kGh), rgb(size_t(kShotW) * kShotH * 3);
+    std::vector<uint8_t> grid(size_t(kGw) * kGh * 3), rgb(size_t(kShotW) * kShotH * 3);
     for (uint32_t y = 0; y < kGh; y++)
       for (uint32_t x = 0; x < kGw; x++) {
         const uint8_t* p = px + 4 * ((y * kStep + kStep / 2) * kShotW + x * kStep + kStep / 2);
-        grid[y * kGw + x] = uint8_t((p[0] * 3 + p[1] * 6 + p[2]) / 10);
+        const size_t o = (size_t(y) * kGw + x) * 3;
+        grid[o] = p[0];
+        grid[o + 1] = p[1];
+        grid[o + 2] = p[2];
       }
     for (uint32_t i = 0; i < kShotW * kShotH; i++) std::memcpy(&rgb[3 * i], px + 4 * i, 3);
     flick_rb_[slot]->unmap();
     uint64_t index = flick_index_[slot];
-    // History of the last two frames (grid + image), consecutive guest frames only.
-    if (REXCVAR_GET(gtav_native_flicker_catch) && flick_hist_n_ == 2 && index == flick_hist_index_[1] + 1 && flick_hist_index_[1] == flick_hist_index_[0] + 1) {
+    if (REXCVAR_GET(gtav_native_flicker_catch) && flick_hist_n_ == 2 &&
+        index > flick_hist_index_[1] && flick_hist_index_[1] > flick_hist_index_[0] &&
+        (index - flick_hist_index_[0]) <= 6) {
       const auto &g0 = flick_hist_grid_[0], &g1 = flick_hist_grid_[1];
-      // Odd points: frame n-1 differs strongly from both neighbours, which agree. GTA's dither
-      // and fades scatter single odd points every frame; a glitch fills whole 4x4-point (32 px)
-      // blocks. At least 6 blocks at least half odd.
-      constexpr uint32_t kBw = kGw / 4, kBh = (kGh + 3) / 4;
+      constexpr uint32_t kBw = kGw / 8, kBh = (kGh + 7) / 8;  // 32x32 px blocks (8x8 grid samples)
       uint32_t block_odd[kBw * kBh] = {};
       const int diff_thr = std::max(1, REXCVAR_GET(gtav_native_flicker_diff));
+      double luma0 = 0, luma1 = 0, luma2 = 0;
+      uint32_t spike_pts = 0;
       for (uint32_t y = 0; y < kGh; y++)
         for (uint32_t x = 0; x < kGw; x++) {
-          uint32_t i = y * kGw + x;
-          int a = g0[i], b = g1[i], c = grid[i];
-          if (std::abs(b - a) > diff_thr && std::abs(b - c) > diff_thr && std::abs(a - c) < 16)
-            block_odd[(y / 4) * kBw + x / 4]++;
+          const size_t o = (size_t(y) * kGw + x) * 3;
+          const int a0 = g0[o], a1 = g0[o + 1], a2 = g0[o + 2];
+          const int b0 = g1[o], b1 = g1[o + 1], b2 = g1[o + 2];
+          const int c0 = grid[o], c1 = grid[o + 1], c2 = grid[o + 2];
+          luma0 += a0 * 0.3 + a1 * 0.6 + a2 * 0.1;
+          luma1 += b0 * 0.3 + b1 * 0.6 + b2 * 0.1;
+          luma2 += c0 * 0.3 + c1 * 0.6 + c2 * 0.1;
+          const int dab = std::max({std::abs(b0 - a0), std::abs(b1 - a1), std::abs(b2 - a2)});
+          const int dbc = std::max({std::abs(b0 - c0), std::abs(b1 - c1), std::abs(b2 - c2)});
+          const int dac = std::max({std::abs(a0 - c0), std::abs(a1 - c1), std::abs(a2 - c2)});
+          if (dab > diff_thr && dbc > diff_thr && dac < std::max(24, diff_thr)) {
+            block_odd[(y / 8) * kBw + x / 8]++;
+            spike_pts++;
+          }
         }
+      const double npts = double(kGw) * kGh;
+      luma0 /= npts; luma1 /= npts; luma2 /= npts;
+      const bool whole_flash = std::abs(luma1 - luma0) > 15.0 && std::abs(luma1 - luma2) > 15.0 &&
+                               std::abs(luma0 - luma2) < 12.0;
       uint32_t odd = 0, x0 = kGw, y0 = kGh, x1 = 0, y1 = 0;
       for (uint32_t by = 0; by < kBh; by++)
         for (uint32_t bx = 0; bx < kBw; bx++)
-          if (block_odd[by * kBw + bx] >= 8) {
+          if (block_odd[by * kBw + bx] >= 16) {  // >=16 of 64 sub-samples: avoids normal camera motion noise
             odd++;
-            x0 = std::min(x0, bx * 4), y0 = std::min(y0, by * 4), x1 = std::max(x1, bx * 4 + 3), y1 = std::max(y1, by * 4 + 3);
+            x0 = std::min(x0, bx * 8), y0 = std::min(y0, by * 8), x1 = std::max(x1, bx * 8 + 7), y1 = std::max(y1, by * 8 + 7);
           }
-      if (odd >= 6) {
+      if (whole_flash || (odd >= 12 && spike_pts >= 2000)) {
         flick_count_++;
         static const uint64_t flick_after = [] {
           const char* e = std::getenv("GTAV_FLICKER_AFTER");
           return e ? std::strtoull(e, nullptr, 10) : 0ull;
         }();
         const bool save = flick_hist_index_[1] >= flick_after &&
-                          odd >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_flicker_min_blocks))) && flick_saved_ < 40;
+                          (whole_flash ||
+                           (spike_pts >= 4000 &&
+                            odd >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_flicker_min_blocks))))) &&
+                          flick_saved_ < 40;
         if (save) flick_saved_++;
-        REXLOG_INFO("[native] flicker #{}: guest frame {} differs from both neighbours in {} of {} 32-px "
-                    "blocks (box {},{}-{},{} of 160x90){}",
-                    flick_count_, flick_hist_index_[1], odd, kBw * kBh, x0, y0, x1, y1,
-                    save ? "; frames saved to logs/flicker" : "");
+        REXLOG_INFO("[native] flicker #{}: guest frame {} (span {}-{}-{}) {}pts {} of {} blocks "
+                    "luma={:.1f}/{:.1f}/{:.1f}{} (box {},{}-{},{} of {}x{}){}",
+                    flick_count_, flick_hist_index_[1], flick_hist_index_[0], flick_hist_index_[1], index,
+                    spike_pts, odd, kBw * kBh, luma0, luma1, luma2, whole_flash ? " FLASH" : "",
+                    x0, y0, x1, y1, kGw, kGh, save ? "; frames saved to logs/flicker" : "");
         if (save) {
           std::error_code ec;
           std::string dir = LogPath("flicker");
