@@ -506,13 +506,13 @@ struct Child {
     }
 #endif
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    if (posix_spawn_file_actions_init(&fa) != 0) return false;
+    bool fa_ok = posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644) == 0 &&
+                 posix_spawn_file_actions_adddup2(&fa, 1, 2) == 0;
 #if !defined(LOADER_NO_SPAWN) && !defined(__ANDROID__)
-    posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
+    fa_ok = fa_ok && posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str()) == 0;
 #endif
-    int err = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+    int err = fa_ok ? posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), environ) : EINVAL;
     posix_spawn_file_actions_destroy(&fa);
     if (err != 0) {
       pid = -1;
@@ -534,7 +534,10 @@ struct Child {
         status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
         return status;
       }
-      if (r < 0 && errno != EINTR) return status = 1;
+      if (r < 0 && errno != EINTR) {
+        pid = -1;
+        return status = 1;
+      }
       if (wait_ms >= 0 && std::chrono::steady_clock::now() >= until) return -1;
       if (wait_ms >= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -556,11 +559,13 @@ std::string Tail(const fs::path& p, size_t bytes) {
   std::ifstream f(p, std::ios::binary);
   if (!f) return {};
   f.seekg(0, std::ios::end);
-  auto size = size_t(f.tellg());
+  const std::streamoff pos = f.tellg();
+  if (pos <= 0) return {};
+  auto size = size_t(pos);
   size_t n = std::min(size, bytes);
-  f.seekg(size - n);
+  f.seekg(std::streamoff(size - n));
   std::string s(n, '\0');
-  f.read(s.data(), n);
+  if (!f.read(s.data(), std::streamsize(n))) s.resize(size_t(std::max<std::streamsize>(0, f.gcount())));
   return s;
 }
 
@@ -599,12 +604,14 @@ bool WriteZip(const fs::path& dir, const std::string& prefix, const fs::path& ip
   std::error_code ec;
   for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator();
        it.increment(ec)) {
-    std::string rel = prefix + fs::relative(it->path(), dir).generic_string();
+    std::error_code item_ec;
+    std::string rel = prefix + fs::relative(it->path(), dir, item_ec).generic_string();
+    if (item_ec) return false;
     const std::string leaf = it->path().filename().string();
     if (leaf.rfind("._", 0) == 0 || leaf == ".DS_Store") continue;  // AppleDouble files break signing
-    if (it->is_directory()) {
+    if (it->is_directory(item_ec) && !item_ec) {
       items.push_back({rel + "/", it->path(), true, false});
-    } else if (it->is_regular_file()) {
+    } else if (!item_ec && it->is_regular_file(item_ec) && !item_ec) {
       items.push_back({rel, it->path(), false, exec_fn(leaf, it->path())});
     }
   }
@@ -612,6 +619,16 @@ bool WriteZip(const fs::path& dir, const std::string& prefix, const fs::path& ip
   std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.name < b.name; });
   fs::path tmp = ipa;
   tmp += ".part";
+  struct RemovePart {
+    fs::path p;
+    bool keep = false;
+    ~RemovePart() {
+      if (!keep) {
+        std::error_code rm_ec;
+        fs::remove(p, rm_ec);
+      }
+    }
+  } guard{tmp};
   std::ofstream z(tmp, std::ios::binary | std::ios::trunc);
   if (!z) return false;
   auto u16 = [&](std::string& b, uint16_t v) { b += char(v & 0xFF), b += char(v >> 8); };
@@ -620,28 +637,35 @@ bool WriteZip(const fs::path& dir, const std::string& prefix, const fs::path& ip
   std::string central;
   std::vector<uint8_t> buf(1 << 20);
   for (const Item& it : items) {
-    const uint64_t offset = uint64_t(z.tellp());
+    const std::streampos offset_pos = z.tellp();
+    if (offset_pos < 0) return false;
+    const uint64_t offset = uint64_t(offset_pos);
     uint32_t crc = 0;
     uint64_t size = 0;
     if (!it.dir) {
       size = fs::file_size(it.path, ec);
+      if (ec) return false;
       std::ifstream f(it.path, std::ios::binary);
+      if (!f) return false;
       while (f) {
         f.read(reinterpret_cast<char*>(buf.data()), buf.size());
         crc = Crc32(crc, buf.data(), size_t(f.gcount()));
       }
+      if (!f.eof()) return false;
     }
-    if (ec || size >= 0xFFFFFFFFull || offset >= 0xFFFFFFFFull) return false;  // (no zip64 needed: ~200 MB)
+    if (size >= 0xFFFFFFFFull || offset >= 0xFFFFFFFFull || it.name.size() > 0xFFFF) return false;
     std::string h;
     u32(h, 0x04034b50), u16(h, 20), u16(h, 0), u16(h, 0), u16(h, kTime), u16(h, kDate);
     u32(h, crc), u32(h, uint32_t(size)), u32(h, uint32_t(size)), u16(h, uint16_t(it.name.size())), u16(h, 0);
     z << h << it.name;
     if (!it.dir) {
       std::ifstream f(it.path, std::ios::binary);
+      if (!f) return false;
       while (f) {
         f.read(reinterpret_cast<char*>(buf.data()), buf.size());
         z.write(reinterpret_cast<const char*>(buf.data()), f.gcount());
       }
+      if (!f.eof()) return false;
     }
     const uint32_t mode = it.dir ? 040755 : it.exec ? 0100755 : 0100644;
     std::string c;
@@ -650,15 +674,19 @@ bool WriteZip(const fs::path& dir, const std::string& prefix, const fs::path& ip
     u16(c, 0), u16(c, 0), u16(c, 0), u16(c, 0), u32(c, (mode << 16) | (it.dir ? 0x10 : 0)), u32(c, uint32_t(offset));
     central += c + it.name;
   }
-  const uint64_t cd = uint64_t(z.tellp());
+  const std::streampos cd_pos = z.tellp();
+  if (cd_pos < 0 || uint64_t(cd_pos) >= 0xFFFFFFFFull || items.size() > 0xFFFF) return false;
+  const uint64_t cd = uint64_t(cd_pos);
   std::string e;
   u32(e, 0x06054b50), u16(e, 0), u16(e, 0), u16(e, uint16_t(items.size())), u16(e, uint16_t(items.size()));
   u32(e, uint32_t(central.size())), u32(e, uint32_t(cd)), u16(e, 0);
   z << central << e;
   z.close();
-  if (!z || items.size() > 0xFFFF) return false;
+  if (!z) return false;
   fs::rename(tmp, ipa, ec);
-  return !ec;
+  if (ec) return false;
+  guard.keep = true;
+  return true;
 }
 
 bool WriteIpa(const fs::path& payload, const fs::path& ipa) {
@@ -983,10 +1011,16 @@ class Installer {
       if (!blob) return SetError(L"Disc 1: " + err);
       auto stfs = OpenStfs(std::move(blob), &err);
       if (!stfs) return SetError(L"Disc 1 package " + Widen(pkg) + L": " + err);
+      const fs::path pkg_root = data_ / L"user" / L"0000000000000000" / Widen(kTitleId) / L"00000002" / Widen(pkg);
       for (const Entry& f : stfs->entries()) {
+        fs::path sub(Widen(f.path));
+        if (sub.empty() || sub.is_absolute() || f.path.find('\\') != std::string::npos)
+          return SetError(L"Disc 1 package " + Widen(pkg) + L" has an unsafe path: " + Widen(f.path));
+        for (const fs::path& part : sub)
+          if (part == L"..")
+            return SetError(L"Disc 1 package " + Widen(pkg) + L" has an unsafe path: " + Widen(f.path));
         std::string rel = pkg + "/" + f.path;
-        fs::path dest = data_ / L"user" / L"0000000000000000" / Widen(kTitleId) / L"00000002" /
-                        Widen(pkg) / Widen(f.path);
+        fs::path dest = pkg_root / sub;
         if (!CopyEntry(*stfs, f, dest, Find(expected_.part, rel), L"Disc 1: " + Widen(rel)))
           return false;
       }
@@ -1740,7 +1774,14 @@ class Installer {
     fs::path rsp = build / L"link.rsp";
     {
       std::ofstream f(rsp);
-      for (auto& o : objects_) f << "\"" << o.string() << "\"\n";
+      for (auto& o : objects_) {
+        f << '"';
+        for (char ch : o.string()) {
+          if (ch == '\\' || ch == '"') f << '\\';
+          f << ch;
+        }
+        f << "\"\n";
+      }
     }
     fs::path out = root_ / L"gtav_game.so.new";
     fs::path log = data_ / L"logs" / L"link.log";

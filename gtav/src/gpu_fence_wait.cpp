@@ -62,8 +62,13 @@ uint32_t Be32(const uint8_t* base, uint32_t address) {
   const uint8_t* p = base + address;
   return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3];
 }
+uint32_t Be32Atomic(const uint8_t* base, uint32_t address) {
+  const uint32_t raw = __atomic_load_n(reinterpret_cast<const uint32_t*>(base + address), __ATOMIC_ACQUIRE);
+  return __builtin_bswap32(raw);
+}
 // --gtav_wait_profile: how far the fence waited for is behind the newest one the CPU issued and
 // ahead of the one the GPU completed (in fence steps of 2), and how long the waits take.
+std::mutex g_fence_stats_mutex;
 struct {
   uint64_t waits = 0, behind_newest = 0, ahead_of_done = 0, newest = 0;
   double ms = 0;
@@ -79,7 +84,9 @@ std::atomic<int> g_block_sleepers{0};
 // The game's own test in 8380CEF8: the fence is no further behind the newest issued one than the
 // completed one is.
 bool FenceDone(const uint8_t* base, uint32_t device, uint32_t fence) {
-  const uint32_t next = Be32(base, device + 11036), done = Be32(base, Be32(base, device + 11024));
+  const uint32_t done_addr = Be32(base, device + 11024);
+  if (!done_addr) return true;
+  const uint32_t next = Be32(base, device + 11036), done = Be32Atomic(base, done_addr);
   return next - fence >= next - done;
 }
 }  // namespace
@@ -104,12 +111,14 @@ REX_HOOK_RAW(sub_83807DC8) {
     if (const int32_t after = REXCVAR_GET(gtav_fence_block_after_us);
         after >= 0 && std::chrono::steady_clock::now() - t_wait_start >= std::chrono::microseconds(after)) {
       const uint32_t device = t_wait_device, fence = t_wait_fence;
-      g_block_sleepers.fetch_add(1, std::memory_order_seq_cst);
-      {
-        std::unique_lock lock(g_block_mutex);
-        g_block_cv.wait_for(lock, std::chrono::milliseconds(2), [&] { return FenceDone(base, device, fence); });
+      if (!FenceDone(base, device, fence)) {
+        g_block_sleepers.fetch_add(1, std::memory_order_seq_cst);
+        {
+          std::unique_lock lock(g_block_mutex);
+          g_block_cv.wait_for(lock, std::chrono::milliseconds(2), [&] { return FenceDone(base, device, fence); });
+        }
+        g_block_sleepers.fetch_sub(1, std::memory_order_seq_cst);
       }
-      g_block_sleepers.fetch_sub(1, std::memory_order_seq_cst);
     }
   }
   __imp__sub_83807DC8(ctx, base);
@@ -121,20 +130,28 @@ REX_HOOK_RAW(sub_8380CEF8) {
   g_gpu_waiters.fetch_add(1, std::memory_order_acq_rel);
   rex_skip_rendering_wake();  // it may be sleeping up to 1 ms before it lets kicks through
   const bool stats = REXCVAR_GET(gtav_wait_profile);
+  const int32_t after = REXCVAR_GET(gtav_fence_block_after_us);
   uint32_t device = ctx.r3.u32, fence = ctx.r4.u32;
-  auto start = std::chrono::steady_clock::now();
+  const bool timed = stats || (after >= 0 && device && fence);
+  auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (stats && device && fence) {
-    uint32_t next = Be32(base, device + 11036), done = Be32(base, Be32(base, device + 11024));
-    g_fence_stats.behind_newest += (next - fence) / 2;
-    g_fence_stats.ahead_of_done += int32_t(fence - done) > 0 ? (fence - done) / 2 : 0;
-    g_fence_stats.newest += fence == next;
+    const uint32_t done_addr = Be32(base, device + 11024);
+    if (done_addr) {
+      uint32_t next = Be32(base, device + 11036), done = Be32Atomic(base, done_addr);
+      std::lock_guard lock(g_fence_stats_mutex);
+      g_fence_stats.behind_newest += (next - fence) / 2;
+      g_fence_stats.ahead_of_done += int32_t(fence - done) > 0 ? (fence - done) / 2 : 0;
+      g_fence_stats.newest += fence == next;
+    }
   }
   t_wait_device = device, t_wait_fence = device ? fence : 0, t_wait_start = start;
   gtav::WaitProfileTimed(0x8380CEF8, ctx, base, [](PPCContext& c, uint8_t* b) { __imp__sub_8380CEF8(c, b); });
   t_wait_fence = 0;
   g_gpu_waiters.fetch_sub(1, std::memory_order_acq_rel);
   if (stats && device && fence) {
-    g_fence_stats.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::lock_guard lock(g_fence_stats_mutex);
+    g_fence_stats.ms += elapsed;
     if (++g_fence_stats.waits == 500) {
       auto& st = g_fence_stats;
       REXLOG_INFO("[waits] GPU fence waits: avg {:.2f} ms, target {:.1f} fences behind the newest issued "

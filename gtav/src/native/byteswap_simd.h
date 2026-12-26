@@ -74,9 +74,10 @@ inline bool CpuHasAvx2() {
 GTAV_SWAP16_TARGET inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
   static const bool avx2 = GTAV_CPU_HAS_AVX2();
   if (avx2) return SwapWordsAvx2(out, in, bytes);
-  for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+  for (uint32_t i = 0; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
 GTAV_SWAP16_TARGET inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  if (unit != 2 && unit != 4) return;
   static const bool avx2 = GTAV_CPU_HAS_AVX2();
   uint32_t i = 0;
   if (avx2 && bytes >= 32) {
@@ -125,9 +126,10 @@ inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
     vst1q_u8(out + i, vrev32q_u8(v0));
     vst1q_u8(out + i + 16, vrev32q_u8(v1));
   }
-  for (; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+  for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
 inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  if (unit != 2 && unit != 4) return;
   uint32_t i = 0;
   for (; i + 32 <= bytes; i += 32) {
     uint8x16_t v0 = vld1q_u8(in + i);
@@ -151,9 +153,10 @@ inline void Swap16Bytes(uint8_t* out, const uint8_t* in, uint32_t unit) {
     for (uint32_t b = 0; b < unit; b++) out[i + b] = in[i + unit - 1 - b];
 }
 inline void SwapWords(uint8_t* out, const uint8_t* in, uint32_t bytes) {
-  for (uint32_t i = 0; i < bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
+  for (uint32_t i = 0; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, 4);
 }
 inline void SwapBytesUnit(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+  if (unit != 2 && unit != 4) return;
   uint32_t i = 0;
   for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
   for (; i + unit <= bytes; i += unit) {

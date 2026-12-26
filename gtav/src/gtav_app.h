@@ -25,13 +25,16 @@
 #endif
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <vector>
 
 class GtavApp : public rex::ReXApp {
  public:
@@ -93,29 +96,48 @@ class GtavApp : public rex::ReXApp {
     const char* secs_env = std::getenv("GTAV_SHOT_SECS");
     int secs = secs_env ? std::atoi(secs_env) : 30;
     if (secs <= 0) secs = 30;
-    std::thread([this, dir = std::string(dir), secs] {
+    shot_thread_ = std::thread([this, dir = std::string(dir), secs] {
       for (int t = secs;; t += secs) {
-        std::this_thread::sleep_for(std::chrono::seconds(secs));
-        if (shutting_down_) return;
+        {
+          std::unique_lock lock(shot_mutex_);
+          if (shot_cv_.wait_for(lock, std::chrono::seconds(secs), [this] { return shutting_down_.load(); })) return;
+        }
         app_context().CallInUIThreadSynchronous([this, &dir, t] {
           auto* gs = runtime() ? runtime()->graphics_system() : nullptr;
           auto* presenter = gs ? gs->presenter() : nullptr;
           rex::ui::RawImage image;
           if (!presenter || !presenter->CaptureGuestOutput(image)) return;
+          if (image.width == 0 || image.height == 0 ||
+              image.data.size() < size_t(image.height - 1) * image.stride + size_t(image.width) * 4)
+            return;
           std::string path = dir + "/shot_" + std::to_string(t) + ".ppm";
           if (FILE* f = std::fopen(path.c_str(), "wb")) {
             std::fprintf(f, "P6\n%u %u\n255\n", image.width, image.height);
-            for (uint32_t y = 0; y < image.height; ++y) {
-              const uint8_t* row = image.data.data() + y * image.stride;
-              for (uint32_t x = 0; x < image.width; ++x) std::fwrite(row + x * 4, 1, 3, f);
+            std::vector<uint8_t> rgb_row(size_t(image.width) * 3);
+            bool ok = true;
+            for (uint32_t y = 0; y < image.height && ok; ++y) {
+              const uint8_t* row = image.data.data() + size_t(y) * image.stride;
+              for (uint32_t x = 0; x < image.width; ++x) {
+                rgb_row[x * 3 + 0] = row[x * 4 + 0];
+                rgb_row[x * 3 + 1] = row[x * 4 + 1];
+                rgb_row[x * 3 + 2] = row[x * 4 + 2];
+              }
+              ok = std::fwrite(rgb_row.data(), 1, rgb_row.size(), f) == rgb_row.size();
             }
             std::fclose(f);
           }
         });
       }
-    }).detach();
+    });
   }
-  void OnShutdown() override { shutting_down_ = true; }
+  void OnShutdown() override {
+    {
+      std::lock_guard lock(shot_mutex_);
+      shutting_down_ = true;
+    }
+    shot_cv_.notify_all();
+    if (shot_thread_.joinable()) shot_thread_.join();
+  }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // iPhone release: the game data is installed on the phone by the setup screen (ios_setup.h) into
   // Documents/data, the Mac install's layout. A dev build passes its own roots in args.txt.
@@ -143,4 +165,7 @@ class GtavApp : public rex::ReXApp {
 
  private:
   std::atomic<bool> shutting_down_{false};
+  std::mutex shot_mutex_;
+  std::condition_variable shot_cv_;
+  std::thread shot_thread_;
 };

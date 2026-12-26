@@ -59,7 +59,10 @@ class Backend {
   struct FrameStats {
     uint32_t draws, skipped, pipelines_created, textures;
     uint32_t rewritten;  // draws whose guest data changed since the D3D call, drawn without a copy
+    uint32_t tex_creates, buf_creates;
     double shader_ms, pipeline_ms, texture_ms, resolve_ms;  // time in cache misses / resolves
+    double evict_ms, prehash_ms, harvest_ms, front_ms, stream_wait_ms, writeback_ms;
+    double tex_create_ms, buf_create_ms;
   };
   FrameStats LastStats() const;
   // Pipelines still to compile while the picture waits for them (the last complete frame is being

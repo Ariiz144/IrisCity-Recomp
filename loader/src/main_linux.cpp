@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
@@ -101,7 +102,7 @@ class TermUi : public InstallUi {
       return;
     }
     last_ = v;
-    int bar = v * 40 / 1000;
+    int bar = std::clamp(v * 40 / 1000, 0, 40);
     printf("\r  [%.*s%*s] %5.1f%%", bar, "########################################", 40 - bar, "",
            v / 10.0);
     fflush(stdout);
@@ -215,6 +216,10 @@ int Setup(std::vector<std::string> given, const std::vector<std::wstring>& game_
       return 1;
     }
     paths[i] = fs::absolute(paths[i], ec).string();
+    if (ec) {
+      fprintf(stderr, "%s: failed to resolve path %s\n", kRowLabels[i], paths[i].c_str());
+      return 1;
+    }
   }
   SaveInputs(paths);
 
@@ -248,10 +253,11 @@ void AddDesktopEntry(InstallUi* ui) {
   fs::path dir = data && *data ? fs::path(data) / "applications" : fs::path(home) / ".local/share/applications";
   std::error_code ec;
   fs::create_directories(dir, ec);
-  // Exec quoting (Desktop Entry spec): the path in double quotes, \ " ` $ escaped.
+  // Exec quoting (Desktop Entry spec): the path in double quotes, \ " ` $ escaped and % doubled.
   std::string exe;
   for (char c : (g_root / "gtav_launcher").string()) {
     if (c == '"' || c == '`' || c == '$' || c == '\\') exe += '\\';
+    if (c == '%') exe += '%';
     exe += c;
   }
   std::ofstream f(dir / "gtav-recomp.desktop");
@@ -305,6 +311,7 @@ struct Gtk {
 #define GTAV_GTK_LOAD(name) ok = ok && (name = reinterpret_cast<decltype(name)>(dlsym(h, #name)));
     GTAV_GTK_FUNCTIONS(GTAV_GTK_LOAD)
 #undef GTAV_GTK_LOAD
+    if (!ok) dlclose(h);
     return ok;
   }
 };
@@ -525,6 +532,7 @@ class SetupWindow : public InstallUi {
     phone_ = -1;
     SetBusy(false);
     if (ok) {
+      quit_when_stopped_ = false;
       g.gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_), 1.0);
       return;  // the build's last Stage() says where the file is
     }
@@ -573,6 +581,10 @@ class SetupWindow : public InstallUi {
         return;
       }
       paths[i] = fs::absolute(paths[i], ec).string();
+      if (ec) {
+        ErrorBox(std::string(kRowLabels[i]) + ": failed to resolve path.");
+        return;
+      }
     }
     SaveInputs(paths);
     cancelled_ = false;
@@ -591,6 +603,7 @@ class SetupWindow : public InstallUi {
   void Finished(bool ok, const std::string& error) {
     SetBusy(false);
     if (ok) {
+      quit_when_stopped_ = false;
       g.gtk_label_set_text(GTK_LABEL(stage_), "Setup finished. Press Play.");
       g.gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_), 1.0);
       return;
@@ -679,7 +692,7 @@ void ShowError(const std::string& text) { fprintf(stderr, "%s\n", text.c_str());
 int main(int argc, char** argv) {
   std::error_code ec;
   g_root = fs::read_symlink("/proc/self/exe", ec).parent_path();
-  if (ec) g_root = fs::absolute(argv[0]).parent_path();
+  if (ec) g_root = fs::absolute(argv[0], ec).parent_path();
   std::signal(SIGINT, [](int) { g_cancelled = 1; });
 
   bool setup = false, unattended = false, cli = false, iphone = false, android = false;

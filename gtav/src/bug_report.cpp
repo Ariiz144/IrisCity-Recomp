@@ -35,7 +35,9 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #else
+#include <spawn.h>
 #include <sys/utsname.h>
+extern char** environ;
 #endif
 
 #ifndef GTAV_BUILD_ID
@@ -81,8 +83,10 @@ class ZipWriter {
     out_.write(data.data(), std::streamsize(data.size()));
     entries_.push_back(e);
   }
-  void Finish() {
-    const uint32_t dir_start = uint32_t(out_.tellp());
+  bool Finish() {
+    const std::streampos pos = out_.tellp();
+    if (pos < 0) return false;
+    const uint32_t dir_start = uint32_t(pos);
     for (const Entry& e : entries_) {
       Put32(0x02014b50);
       Put16(20), Put16(20), Put16(0x0800), Put16(0), Put16(0), Put16(0x21);
@@ -91,10 +95,14 @@ class ZipWriter {
       Put32(0), Put32(e.offset);
       out_.write(e.name.data(), std::streamsize(e.name.size()));
     }
-    const uint32_t dir_size = uint32_t(out_.tellp()) - dir_start;
+    const std::streampos end_pos = out_.tellp();
+    if (end_pos < 0 || uint32_t(end_pos) < dir_start) return false;
+    const uint32_t dir_size = uint32_t(end_pos) - dir_start;
     Put32(0x06054b50);
     Put16(0), Put16(0), Put16(uint16_t(entries_.size())), Put16(uint16_t(entries_.size()));
     Put32(dir_size), Put32(dir_start), Put16(0);
+    out_.flush();
+    return out_.good();
   }
 
  private:
@@ -113,10 +121,14 @@ bool ReadTail(const fs::path& path, size_t limit, std::string* out) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) return false;
   const std::streamoff size = in.tellg();
+  if (size < 0) return false;
   const std::streamoff start = size > std::streamoff(limit) ? size - std::streamoff(limit) : 0;
   in.seekg(start);
   out->assign(size_t(size - start), '\0');
-  in.read(out->data(), std::streamsize(out->size()));
+  if (!out->empty() && !in.read(out->data(), std::streamsize(out->size()))) {
+    out->clear();
+    return false;
+  }
   if (start > 0) {
     const size_t nl = out->find('\n');
     if (nl != std::string::npos) out->erase(0, nl + 1);
@@ -133,8 +145,14 @@ std::string Trim(std::string s) {
 std::string SystemInfo(const std::string& reason, const std::string& log_text) {
   std::ostringstream o;
   const std::time_t now = std::time(nullptr);
-  char when[64];
-  std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+  char when[64] = {};
+  std::tm tm_buf{};
+#ifdef _WIN32
+  localtime_s(&tm_buf, &now);
+#else
+  localtime_r(&now, &tm_buf);
+#endif
+  std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm_buf);
   o << "GTA V recomp bug report\n";
   o << "created: " << when << " (" << reason << ")\n";
   o << "build: " << GTAV_BUILD_ID << "\n";
@@ -179,7 +197,10 @@ std::string SystemInfo(const std::string& reason, const std::string& log_text) {
     std::ifstream cpu("/proc/cpuinfo");
     while (std::getline(cpu, line))
       if (line.rfind("model name", 0) == 0) {
-        o << "cpu: " << Trim(line.substr(line.find(':') + 2)) << "\n";
+        if (const size_t colon = line.find(':'); colon != std::string::npos && colon + 1 < line.size()) {
+          size_t start = line.find_first_not_of(" \t", colon + 1);
+          o << "cpu: " << Trim(start == std::string::npos ? "" : line.substr(start)) << "\n";
+        }
         break;
       }
     std::ifstream mem("/proc/meminfo");
@@ -196,15 +217,20 @@ std::string SystemInfo(const std::string& reason, const std::string& log_text) {
   std::vector<std::string> gpu;
   while (std::getline(lines, line))
     if (line.find("[native] Vulkan device:") != std::string::npos || line.find("[native] using ") != std::string::npos ||
-        line.find("audio endpoint") != std::string::npos)
-      gpu.push_back(line.substr(line.find(']') + 2));
+        line.find("audio endpoint") != std::string::npos) {
+      const size_t rb = line.find(']');
+      gpu.push_back(rb != std::string::npos && rb + 2 <= line.size() ? line.substr(rb + 2) : line);
+    }
   for (size_t i = gpu.size() > 8 ? gpu.size() - 8 : 0; i < gpu.size(); ++i) o << "log: " << gpu[i] << "\n";
   return o.str();
 }
 
 fs::path LogPath() {
   const std::string& p = REXCVAR_GET(log_file);
-  return p.empty() ? fs::path() : fs::absolute(p);
+  if (p.empty()) return fs::path();
+  std::error_code ec;
+  const fs::path abs = fs::absolute(p, ec);
+  return ec ? fs::path(p) : abs;
 }
 
 }  // namespace
@@ -219,8 +245,14 @@ std::string Create(const std::string& reason) {
   const fs::path dir = LogDir();
   fs::create_directories(dir, ec);
   const std::time_t now = std::time(nullptr);
-  char stamp[32];
-  std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
+  char stamp[32] = {};
+  std::tm tm_buf{};
+#ifdef _WIN32
+  localtime_s(&tm_buf, &now);
+#else
+  localtime_r(&now, &tm_buf);
+#endif
+  std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_buf);
   const fs::path zip_path = dir / (std::string("gtav-bug-report-") + stamp + ".zip");
   ZipWriter zip(zip_path);
   if (!zip.ok()) return {};
@@ -250,7 +282,10 @@ std::string Create(const std::string& reason) {
     for (const auto& n : st.missing_at_draw) o << n << "\n";
     zip.Add("shaders.txt", o.str());
   }
-  zip.Finish();
+  if (!zip.Finish()) {
+    fs::remove(zip_path, ec);
+    return {};
+  }
   REXLOG_INFO("[bug report] {} written ({})", zip_path.string(), reason);
   return zip_path.string();
 }
@@ -265,8 +300,10 @@ void ShowInFolder(const std::string& path) {
   const std::string cmd = "open -R '" + path + "' >/dev/null 2>&1 &";
   std::system(cmd.c_str());
 #else
-  const std::string cmd = "xdg-open '" + fs::path(path).parent_path().string() + "' >/dev/null 2>&1 &";
-  std::system(cmd.c_str());
+  const std::string dir = fs::path(path).parent_path().string();
+  char* const argv[] = {const_cast<char*>("xdg-open"), const_cast<char*>(dir.c_str()), nullptr};
+  pid_t pid = -1;
+  (void)posix_spawnp(&pid, "xdg-open", nullptr, nullptr, argv, environ);
 #endif
 }
 
@@ -279,7 +316,11 @@ std::string CreateIfLastRunCrashed() {
   const fs::path kept = LogDir() / "last-crash.txt";
   fs::create_directories(kept.parent_path(), ec);
   fs::rename(crash, kept, ec);
-  if (ec) fs::copy_file(crash, kept, fs::copy_options::overwrite_existing, ec), fs::remove(crash, ec);
+  if (ec) {
+    std::error_code copy_ec;
+    fs::copy_file(crash, kept, fs::copy_options::overwrite_existing, copy_ec);
+    if (!copy_ec) fs::remove(crash, ec);
+  }
   return Create("the previous run crashed");
 }
 

@@ -50,7 +50,21 @@ std::wstring Widen(const std::string& s) {
       continue;
     }
     uint32_t cp = len == 1 ? c : c & (0x7F >> len);
-    for (int k = 1; k < len; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+    bool valid = true;
+    for (int k = 1; k < len; ++k) {
+      unsigned char cont = static_cast<unsigned char>(s[i + k]);
+      if ((cont & 0xC0) != 0x80) {
+        valid = false;
+        break;
+      }
+      cp = (cp << 6) | (cont & 0x3F);
+    }
+    const bool overlong = (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000);
+    if (!valid || overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      w += L'\uFFFD';
+      ++i;
+      continue;
+    }
     w += wchar_t(cp);
     i += len;
   }
@@ -154,7 +168,7 @@ class SliceBlob : public Blob {
  public:
   SliceBlob(Blob* parent, uint64_t base, uint64_t size) : parent_(parent), base_(base), size_(size) {}
   bool ReadAt(uint64_t offset, void* dst, size_t size) override {
-    if (offset + size > size_) return false;
+    if (offset > size_ || size > size_ - offset) return false;
     return parent_->ReadAt(base_ + offset, dst, size);
   }
   uint64_t size() const override { return size_; }
@@ -264,7 +278,7 @@ class DiscImage : public Source {
         e.path = path;
         e.size = length;
         e.offset = base_ + uint64_t(start) * kSector;
-        if (e.offset + e.size > blob_->size()) return false;
+        if (e.offset > blob_->size() || e.size > blob_->size() - e.offset) return false;
         entries_.push_back(e);
       }
       if (left) stack.push_back(uint32_t(left) * 4);
@@ -368,7 +382,7 @@ class Stfs : public Source {
         *error = L"Read error in the package's file table.";
         return false;
       }
-      if (!NextBlock(b, &b)) {
+      if (i + 1 < ft_blocks && !NextBlock(b, &b)) {
         *error = L"Read error in the package's hash tables.";
         return false;
       }
@@ -383,6 +397,10 @@ class Stfs : public Source {
       const uint8_t* e = &raw[i];
       uint8_t nl = e[0x28] & 0x3F;
       if (nl == 0) break;
+      if (nl > 0x28) {
+        *error = L"Invalid filename length in the package's file table.";
+        return false;
+      }
       Raw r{std::string(reinterpret_cast<const char*>(e), nl),
             int16_t(uint16_t(e[0x32]) << 8 | e[0x33]), bool(e[0x28] & 0x80)};
       all.push_back(r);

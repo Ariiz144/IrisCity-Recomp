@@ -217,8 +217,10 @@ constexpr uint32_t kClockMinusMs = 0x8201CD20;  // float -1000.0, the factor the
 constexpr size_t kNumClocks = std::size(kClocks);
 uint32_t Load32(const uint8_t* base, uint32_t a) { uint32_t v; std::memcpy(&v, base + a, 4); return __builtin_bswap32(v); }
 float g_clock_carry[kNumClocks] = {};
-uint32_t g_carried_ms = 0;   // added to the game timer since the last LogClockRate line
-uint32_t g_clamped_dt = 0;   // frames hitting fwTimer's ~66.7 ms cap (real time dropped)
+uint32_t g_carried_ms = 0;    // added to the game timer since the last LogClockRate line
+uint32_t g_clamped_dt = 0;    // frames hitting fwTimer's ~66.7 ms cap (real time dropped)
+uint32_t g_paused_frames = 0; // frames where the game timer did not advance (pause/reset)
+uint32_t g_slowmo_frames = 0; // frames advancing < 15 ms (slow-mo/wheel/ability)
 float g_max_step_ms = 0.0f;
 
 struct ClockSnapshot {
@@ -238,16 +240,20 @@ void LogClockRate(const uint8_t* base) {
   static clock::time_point real_start;
   const uint32_t game = Load32(base, kClockBase - 9240);
   if (updates++ == 0) {
-    game_start = game, real_start = clock::now(), g_carried_ms = 0, g_clamped_dt = 0, g_max_step_ms = 0.0f;
+    game_start = game, real_start = clock::now(), g_carried_ms = 0, g_clamped_dt = 0, g_paused_frames = 0,
+    g_slowmo_frames = 0, g_max_step_ms = 0.0f;
     return;
   }
   if (updates < 3000) return;
   const double real_ms = std::chrono::duration<double, std::milli>(clock::now() - real_start).count();
-  REXLOG_INFO("[clock] game timer +{} ms in {:.0f} ms real over {} frames ({} ms carried, {} clamped >=66ms, max step {:.1f} ms)",
-              game - game_start, real_ms, updates - 1, g_carried_ms, g_clamped_dt, g_max_step_ms);
+  REXLOG_INFO("[clock] game timer +{} ms in {:.0f} ms real over {} frames ({} ms carried, {} clamped >=66ms, {} paused, {} slowmo, max step {:.1f} ms)",
+              game - game_start, real_ms, updates - 1, g_carried_ms, g_clamped_dt, g_paused_frames, g_slowmo_frames,
+              g_max_step_ms);
   updates = 0;
   g_carried_ms = 0;
   g_clamped_dt = 0;
+  g_paused_frames = 0;
+  g_slowmo_frames = 0;
   g_max_step_ms = 0.0f;
 }
 void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
@@ -266,6 +272,8 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
     if (a == kClockBase - 9240) {
       if (ms > g_max_step_ms) g_max_step_ms = ms;
       if (ms >= 66.0f) g_clamped_dt++;
+      if (time == before.time[i]) g_paused_frames++;
+      else if (ms > 0.0f && ms < 15.0f) g_slowmo_frames++;
     }
     if (Load32(base, a + 4) != before.frames[i] + 1 || !(ms > 0.0f && ms < 1000.0f) ||
         time - before.time[i] != uint32_t(std::trunc(ms))) {

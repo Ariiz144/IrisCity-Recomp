@@ -49,7 +49,7 @@ std::mutex g_input_mutex;
 std::vector<Input> g_input;
 std::atomic<bool> g_open{false};
 std::atomic<bool> g_game_paused{false};
-bool g_pause_docked = false;
+std::atomic<bool> g_pause_docked{false};
 bool g_controls_open = false;
 std::mutex g_notice_mutex;
 std::string g_notice;
@@ -72,6 +72,7 @@ constexpr const char* kSettings[] = {
     "gpu_skip_rendering_lag_ms",
     "gtav_native_exact_cache",
     "gtav_native_texture_recheck_frames",
+    "gtav_native_texture_budget_mb",
     "gtav_native_record_workers",
     "gtav_touch_controls",
     "gtav_touch_scale",
@@ -100,10 +101,22 @@ std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 constexpr int kSettingsVersion = 2;
 
 void SaveSettings() {
-  std::ofstream out(SettingsPath());
-  out << "# GTA V native renderer settings (Esc menu). name=value, applied over the command line.\n";
-  out << "settings_version=" << kSettingsVersion << '\n';
-  for (const char* name : kSettings) out << name << '=' << rex::cvar::GetFlagByName(name) << '\n';
+  if (std::getenv("GTAV_IGNORE_SETTINGS")) return;
+  const auto path = SettingsPath();
+  auto tmp = path;
+  tmp += ".tmp";
+  bool ok = false;
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << "# GTA V native renderer settings (Esc menu). name=value, applied over the command line.\n";
+    out << "settings_version=" << kSettingsVersion << '\n';
+    for (const char* name : kSettings) out << name << '=' << rex::cvar::GetFlagByName(name) << '\n';
+    out.flush();
+    ok = bool(out);
+  }
+  std::error_code ec;
+  if (ok) std::filesystem::rename(tmp, path, ec);
+  else std::filesystem::remove(tmp, ec);
 }
 
 bool GetBool(const char* name) { return rex::cvar::GetFlagByName(name) == "true"; }
@@ -211,7 +224,7 @@ void EnsureContext(uint32_t h) {
 }
 
 void Push(const Input& in) {
-  if (!g_open) return;
+  if (!g_open.load(std::memory_order_relaxed) && !g_pause_docked.load(std::memory_order_relaxed)) return;
   std::lock_guard lock(g_input_mutex);
   if (g_input.size() < 1024) g_input.push_back(in);
 }
@@ -320,7 +333,7 @@ void Build(uint32_t fps, double frame_ms) {
     if (ImGui::Button("Max performance")) ApplyPreset(false);
     ImGui::SameLine();
     if (ImGui::Button("Low-end PC")) ApplyLowEndPreset();
-    ImGui::TextDisabled("Low-end PC: 960x540 (next start), 30 fps, half-rate reflections.");
+    ImGui::TextDisabled("Low-end PC: 960x540 (next start), 30 fps, 1/6-rate reflections.");
 #endif
   };
   auto frame_rate = [&] {
@@ -628,11 +641,12 @@ void Build(uint32_t fps, double frame_ms) {
   if (g_controls_open) controls::DrawWindow(&g_controls_open, g_scale);
 #endif
   if (!open) {
-    if (g_pause_docked) {
+    if (g_pause_docked.load(std::memory_order_relaxed)) {
       SetBool("gtav_settings_in_pause", false);
       SaveSettings();
     } else {
       g_open = false;
+      g_controls_open = false;
     }
   }
 }
@@ -683,6 +697,7 @@ void LoadSettings() {
   if (in) {
     std::string line;
     while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty() || line[0] == '#') continue;
       auto eq = line.find('=');
       if (eq == std::string::npos) continue;
@@ -741,8 +756,11 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     if (now < g_notice_until) notice = g_notice;
   }
   const bool paused_panel = !g_open && g_game_paused.load(std::memory_order_relaxed) && GetBool("gtav_settings_in_pause");
-  g_pause_docked = paused_panel;
-  if (!g_open && !paused_panel && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
+  g_pause_docked.store(paused_panel, std::memory_order_relaxed);
+  if (!g_open && !paused_panel && !touch_overlay && !pending_shaders && notice.empty()) {
+    g_controls_open = false;
+    return nullptr;
+  }
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);

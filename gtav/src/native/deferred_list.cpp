@@ -162,6 +162,7 @@ void DeferredCommandList::Begin(RenderCommandList* target, uint32_t workers,
   write_block_ = write_offset_ = 0;
   chunk_count_ = next_take_ = done_count_ = 0;
   since_wake_ = 0;
+  in_order_only_ = false;
   lists_.clear();
   finished_ = false;
   OpenChunk(target);
@@ -180,16 +181,14 @@ void DeferredCommandList::OpenChunk(RenderCommandList* list) {
 }
 
 void DeferredCommandList::Cut() {
+  if (!next_list_) return;
   RenderCommandList* list = next_list_();
+  if (!list) return;
   open_->closed.store(true, std::memory_order_release);
   {
     std::lock_guard lock(mutex_);
     OpenChunk(list);
-  }
-  // The reader of the closed chunk may sleep for more of it, and an idle worker can take the new one.
-  if (sleepers_.load(std::memory_order_seq_cst)) {
-    std::lock_guard lock(mutex_);
-    work_cv_.notify_all();
+    if (sleepers_.load(std::memory_order_seq_cst)) work_cv_.notify_all();
   }
 }
 
@@ -215,7 +214,7 @@ double DeferredCommandList::Finish() {
   {
     std::unique_lock lock(mutex_);
     if (done_count_ != chunk_count_) work_cv_.notify_all();  // (a reader sleeping for more of its chunk)
-    while (done_count_ != chunk_count_) done_cv_.wait_for(lock, std::chrono::milliseconds(1));
+    done_cv_.wait(lock, [this] { return done_count_ == chunk_count_; });
   }
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
@@ -274,6 +273,10 @@ void DeferredCommandList::Publish() {
   open_->published.store(++open_records_, std::memory_order_release);
   if (++since_wake_ >= kWakeBatch) {
     since_wake_ = 0;
+    // Full barrier only on the wake-check batch (not every record): pairs with ReplayChunk's
+    // seq_cst sleepers_++ before re-reading published so a wake is never missed without stalling
+    // x86-64's store buffer on every draw/state command.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (sleepers_.load(std::memory_order_seq_cst)) {
       std::lock_guard lock(mutex_);
       work_cv_.notify_all();

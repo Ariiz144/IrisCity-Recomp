@@ -58,7 +58,8 @@ std::unordered_map<uint32_t, HandleStats> g_handles;
 
 std::mutex g_tables_mutex;
 std::vector<std::shared_ptr<ThreadTable>> g_tables;
-Clock::time_point g_window_start = Clock::now();
+std::atomic<int64_t> g_window_start_ns{
+    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()};
 std::mutex g_report_mutex;
 
 ThreadTable& Table() {
@@ -101,11 +102,12 @@ ThreadTable& Table() {
 
 void Report() {
   auto now = Clock::now();
-  double window = std::chrono::duration<double>(now - g_window_start).count();
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+  double window = double(now_ns - g_window_start_ns.load(std::memory_order_relaxed)) * 1e-9;
   if (window < 5.0) return;
   std::unique_lock rl(g_report_mutex, std::try_to_lock);
   if (!rl.owns_lock()) return;
-  g_window_start = now;
+  g_window_start_ns.store(now_ns, std::memory_order_relaxed);
   std::vector<std::shared_ptr<ThreadTable>> tables;
   {
     std::lock_guard lock(g_tables_mutex);

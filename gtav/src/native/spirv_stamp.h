@@ -23,13 +23,19 @@ inline bool RefreshSpirvDir(const std::filesystem::path& dir) {
   fs::create_directories(dir, ec);
   const fs::path stamp = dir / "translation.txt";
   std::string have;
-  if (std::ifstream in{stamp}) std::getline(in, have);
+  if (std::ifstream in{stamp}) {
+    std::getline(in, have);
+    if (!have.empty() && have.back() == '\r') have.pop_back();
+  }
   if (have == kSpirvStamp) return false;
   bool removed = false;
   for (fs::directory_iterator it{dir, ec}, end; !ec && it != end; it.increment(ec)) {
     const fs::path& p = it->path();
     const auto ext = p.extension();
-    if (ext == ".spv" || ext == ".indirect" || ext == ".tmp") removed |= fs::remove(p, ec);
+    if (ext == ".spv" || ext == ".indirect" || ext == ".tmp") {
+      std::error_code rm_ec;
+      removed |= fs::remove(p, rm_ec);
+    }
   }
   std::ofstream{stamp, std::ios::trunc} << kSpirvStamp << "\n";
   return removed;

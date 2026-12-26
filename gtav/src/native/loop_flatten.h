@@ -13,9 +13,9 @@
 
 #pragma once
 
+#include <charconv>
 #include <cctype>
 #include <cstdint>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -39,13 +39,42 @@ inline bool StartsWith(std::string_view s, std::string_view prefix) {
   return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
 }
 
-inline bool ContainsStandalonePc(std::string_view line) {
+inline void SkipWs(std::string_view s, size_t& pos) {
+  while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+}
+
+inline bool ParseUint32(std::string_view s, uint32_t& out) {
+  if (s.empty() || !std::isdigit(static_cast<unsigned char>(s.front()))) return false;
+  uint32_t val = 0;
+  const auto res = std::from_chars(s.data(), s.data() + s.size(), val);
+  if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || val == 0xFFFFFFFFu) return false;
+  out = val;
+  return true;
+}
+
+inline bool MatchCaseLabel(std::string_view tr, uint32_t& out_id) {
+  if (!StartsWith(tr, "case") || tr.size() < 7 || !std::isspace(static_cast<unsigned char>(tr[4]))) return false;
+  if (tr.back() != ':') return false;
+  return ParseUint32(Trim(tr.substr(4, tr.size() - 5)), out_id);
+}
+
+inline bool MatchPcAssign(std::string_view tr, uint32_t& out_tgt) {
+  if (!StartsWith(tr, "pc") || tr.back() != ';') return false;
+  size_t pos = 2;
+  SkipWs(tr, pos);
+  if (pos >= tr.size() || tr[pos] != '=') return false;
+  ++pos;
+  SkipWs(tr, pos);
+  return ParseUint32(Trim(tr.substr(pos, tr.size() - 1 - pos)), out_tgt);
+}
+
+inline bool ContainsKeyword(std::string_view line, std::string_view kw) {
   size_t pos = 0;
-  while ((pos = line.find("pc", pos)) != std::string_view::npos) {
+  while ((pos = line.find(kw, pos)) != std::string_view::npos) {
     const bool left_ok = (pos == 0) || !IsIdentChar(line[pos - 1]);
-    const bool right_ok = (pos + 2 >= line.size()) || !IsIdentChar(line[pos + 2]);
+    const bool right_ok = (pos + kw.size() >= line.size()) || !IsIdentChar(line[pos + kw.size()]);
     if (left_ok && right_ok) return true;
-    pos += 2;
+    pos += kw.size();
   }
   return false;
 }
@@ -59,7 +88,7 @@ inline void UpdateBraceDepth(std::string_view line, int& depth) {
 
 struct CaseBlock {
   uint32_t id = 0;
-  std::vector<std::string> lines;
+  std::vector<std::string_view> lines;
   bool has_branch_or_break = false;
 };
 
@@ -76,41 +105,46 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
   // Require a single state-machine loop.
   if (text.find("while (true)", while_pos + 12) != std::string::npos) return false;
 
-  static const std::regex kHdr(R"(^while \(true\)\s*\{\s*switch \(pc\)\s*\{)");
-  std::smatch m_hdr;
-  const std::string tail_from_while = text.substr(while_pos);
-  if (!std::regex_search(tail_from_while, m_hdr, kHdr)) return false;
+  const std::string_view sv(text);
+  size_t pos = while_pos + 12;
+  SkipWs(sv, pos);
+  if (pos >= sv.size() || sv[pos] != '{') return false;
+  ++pos;
+  SkipWs(sv, pos);
+  if (!StartsWith(sv.substr(pos), "switch (pc)")) return false;
+  pos += 11;
+  SkipWs(sv, pos);
+  if (pos >= sv.size() || sv[pos] != '{') return false;
+  const size_t sw_open = pos;
 
-  const size_t sw_open_rel = tail_from_while.find('{', tail_from_while.find("switch"));
   int depth = 0;
-  size_t sw_close_rel = std::string::npos;
-  for (size_t i = sw_open_rel; i < tail_from_while.size(); ++i) {
-    if (tail_from_while[i] == '{') ++depth;
-    else if (tail_from_while[i] == '}') {
+  size_t sw_close = std::string_view::npos;
+  for (size_t i = sw_open; i < sv.size(); ++i) {
+    if (sv[i] == '{') ++depth;
+    else if (sv[i] == '}') {
       if (--depth == 0) {
-        sw_close_rel = i;
+        sw_close = i;
         break;
       }
     }
   }
-  if (sw_close_rel == std::string::npos) return false;
+  if (sw_close == std::string_view::npos) return false;
 
-  static const std::regex kTail(R"(^\s*break;\s*\})");
-  std::smatch m_tail;
-  const std::string after_sw = tail_from_while.substr(sw_close_rel + 1);
-  if (!std::regex_search(after_sw, m_tail, kTail)) return false;
+  size_t tail = sw_close + 1;
+  SkipWs(sv, tail);
+  if (!StartsWith(sv.substr(tail), "break;")) return false;
+  tail += 6;
+  SkipWs(sv, tail);
+  if (tail >= sv.size() || sv[tail] != '}') return false;
+  const size_t block_end = tail + 1;
 
-  const size_t block_end = while_pos + sw_close_rel + 1 + static_cast<size_t>(m_tail.length());
-  const std::string_view sw_body(text.data() + while_pos + sw_open_rel + 1, sw_close_rel - sw_open_rel - 1);
-
-  static const std::regex kCase(R"(^case\s+(\d+)\s*:$)");
-  static const std::regex kPcAssign(R"(^pc\s*=\s*(\d+)\s*;$)");
+  const std::string_view sw_body = sv.substr(sw_open + 1, sw_close - sw_open - 1);
 
   // Split switch body into case blocks and validate strict forward-only control flow.
   std::vector<CaseBlock> cases;
   std::unordered_set<uint32_t> jump_targets;
   int brace_depth = 0;
-  std::string pending_pc_target;
+  bool awaiting_continue = false;
   bool seen_continue_after_pc = false;
 
   size_t line_start = 0;
@@ -122,23 +156,24 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
     line_start = (line_end < sw_body.size()) ? line_end + 1 : line_end;
 
     const std::string_view tr = Trim(raw_line);
-    if (tr.empty()) continue;
+    if (tr.empty() || StartsWith(tr, "//")) continue;
 
     // A statement inside a case after `pc = T; continue;` would need a flag guard; bail cleanly.
+    uint32_t cid = 0;
+    const bool is_case = (brace_depth == 0 && MatchCaseLabel(tr, cid));
     const bool is_else = (tr == "else" || StartsWith(tr, "else ") || StartsWith(tr, "else{"));
-    if (seen_continue_after_pc && tr != "}" && !is_else &&
-        !(brace_depth == 0 && std::regex_match(tr.begin(), tr.end(), kCase))) {
+    if (seen_continue_after_pc && tr != "}" && !is_case) {
+      // Only permit closing braces for the `if (...) { pc = T; continue; }` chain; bail on any
+      // `else` or trailing statement that could execute after dropping `continue;`.
       return false;
     }
 
-    std::match_results<std::string_view::const_iterator> mc;
-    if (brace_depth == 0 && std::regex_match(tr.begin(), tr.end(), mc, kCase)) {
-      const uint32_t cid = static_cast<uint32_t>(std::stoul(mc[1].str()));
+    if (is_case) {
       if (!cases.empty() && cid <= cases.back().id) return false;
       CaseBlock cb;
       cb.id = cid;
       cases.push_back(std::move(cb));
-      pending_pc_target.clear();
+      awaiting_continue = false;
       seen_continue_after_pc = false;
       continue;
     }
@@ -146,56 +181,50 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
     if (cases.empty()) return false;
     CaseBlock& cur = cases.back();
 
+    // Reject nested loops inside a case (their `continue;`/`break;` cannot be flattened).
+    if (ContainsKeyword(tr, "for") || ContainsKeyword(tr, "while") || ContainsKeyword(tr, "do")) return false;
+    if (is_else && seen_continue_after_pc) return false;
+
     // Reject nested breaks/continues that aren't the exact `pc = T; continue;` or top-level `break;`.
     if (tr == "continue;") {
-      if (pending_pc_target.empty()) return false;
-      pending_pc_target.clear();
+      if (!awaiting_continue) return false;
+      awaiting_continue = false;
       seen_continue_after_pc = true;
       continue;  // dropped: exiting the `if (pc == K)` block continues to the target guard
     }
-    if (!pending_pc_target.empty()) return false;  // `pc = T;` must be immediately followed by `continue;`
+    if (awaiting_continue) return false;  // `pc = T;` must be immediately followed by `continue;`
 
     if (tr == "break;") {
       if (brace_depth != 0) return false;
-      cur.lines.push_back(std::string(raw_line.substr(0, raw_line.find('b'))) + "pc = 0xFFFFFFFFu;");
+      cur.lines.push_back(raw_line);
       cur.has_branch_or_break = true;
       continue;
     }
 
-    std::match_results<std::string_view::const_iterator> mp;
-    if (std::regex_match(tr.begin(), tr.end(), mp, kPcAssign)) {
-      const uint32_t tgt = static_cast<uint32_t>(std::stoul(mp[1].str()));
+    uint32_t tgt = 0;
+    if (MatchPcAssign(tr, tgt)) {
       if (tgt <= cur.id) return false;  // real backward/self loop: keep while (true)
       jump_targets.insert(tgt);
-      pending_pc_target = mp[1].str();
+      awaiting_continue = true;
       cur.has_branch_or_break = true;
-      cur.lines.emplace_back(raw_line);
+      cur.lines.push_back(raw_line);
       continue;
     }
 
-    if (ContainsStandalonePc(tr)) return false;
-    if (tr == "}" && seen_continue_after_pc && brace_depth == 1) {
-      // Closing the `if (...) { pc = T; continue; }` block; leave seen_continue_after_pc until
-      // `else` or the next case label so any unrelated trailing statement causes a safe bailout.
-    } else if (seen_continue_after_pc && (tr == "else" || StartsWith(tr, "else ") || StartsWith(tr, "else{"))) {
-      seen_continue_after_pc = false;
-    } else if (tr != "}") {
-      seen_continue_after_pc = false;
-    }
-
-    cur.lines.emplace_back(raw_line);
+    if (ContainsKeyword(tr, "pc")) return false;
+    cur.lines.push_back(raw_line);
     UpdateBraceDepth(tr, brace_depth);
     if (brace_depth < 0) return false;
   }
 
-  if (cases.empty() || brace_depth != 0 || !pending_pc_target.empty()) return false;
+  if (cases.empty() || brace_depth != 0 || awaiting_continue) return false;
   if (cases.front().id != 0) return false;
 
   // Group consecutive straight-line cases into runs so DXC sees only real branch/target blocks.
   struct Run {
     uint32_t entry_id = 0;
     uint32_t fallthrough_id = 0xFFFFFFFFu;
-    std::vector<std::string> lines;
+    std::vector<std::string_view> lines;
     bool has_branch_or_break = false;
   };
   std::vector<Run> runs;
@@ -209,7 +238,7 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
       runs.push_back(std::move(r));
     }
     Run& cur_run = runs.back();
-    for (const std::string& l : c.lines) cur_run.lines.push_back(l);
+    for (std::string_view l : c.lines) cur_run.lines.push_back(l);
     cur_run.has_branch_or_break |= c.has_branch_or_break;
   }
 
@@ -226,9 +255,14 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
       replacement += (need_guard ? "\t\t" : "\t");
       replacement += "pc = " + std::to_string(r.fallthrough_id) + ";\n";
     }
-    for (const std::string& l : r.lines) {
-      if (need_guard) replacement += "\t";
-      replacement += l;
+    for (std::string_view l : r.lines) {
+      if (need_guard) replacement += '\t';
+      if (Trim(l) == "break;") {
+        replacement.append(l.substr(0, l.find('b')));
+        replacement += "pc = 0xFFFFFFFFu;";
+      } else {
+        replacement.append(l);
+      }
       replacement += '\n';
     }
     if (need_guard) {
@@ -236,7 +270,6 @@ inline bool FlattenForwardSwitchLoop(std::string& text) {
     }
   }
 
-  // Only suppress `pc` assignment warning/overhead when the last line ended in break.
   std::string out;
   out.reserve(text.size() + replacement.size());
   out.append(text.data(), while_pos);

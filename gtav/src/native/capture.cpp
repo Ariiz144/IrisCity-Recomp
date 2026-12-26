@@ -158,6 +158,7 @@ struct InlineConstants {
   bool any = false;
   // The pending load: its data is written by the caller after 83813580 returns.
   uint32_t pending_ptr = 0, pending_bank = 0, pending_start = 0, pending_count = 0;
+  uint32_t valid_count = 0;
 };
 InlineConstants g_inline_consts;
 
@@ -165,11 +166,20 @@ void FlushInlineConstants() {
   auto& c = g_inline_consts;
   if (!c.pending_ptr) return;
   const uint8_t* src = REX_KERNEL_MEMORY()->TranslateVirtual(c.pending_ptr);
-  for (uint32_t i = 0; i < c.pending_count && c.pending_start + i < 256; i++) {
-    std::memcpy(c.data[c.pending_bank][c.pending_start + i], src + 16 * i, 16);
-    c.valid[c.pending_bank][c.pending_start + i] = true;
+  if (!src) {
+    c.pending_ptr = 0;
+    return;
   }
-  c.any = true;
+  const uint32_t limit = c.pending_start < 256 ? 256 - c.pending_start : 0;
+  for (uint32_t i = 0; i < c.pending_count && i < limit; i++) {
+    const uint32_t idx = c.pending_start + i;
+    std::memcpy(c.data[c.pending_bank][idx], src + 16 * i, 16);
+    if (!c.valid[c.pending_bank][idx]) {
+      c.valid[c.pending_bank][idx] = true;
+      c.valid_count++;
+    }
+  }
+  c.any = c.valid_count > 0;
   c.pending_ptr = 0;
 }
 FramePacket g_packet;
@@ -227,20 +237,28 @@ void OnSetStreamSource(uint32_t, uint32_t stream, uint32_t vb, uint32_t offset, 
 }
 
 void OnInlineConstants(uint32_t bank, uint32_t start, uint32_t count, uint32_t data) {
+  if (!Active()) return;
   FlushInlineConstants();
-  if (bank > 1 || !data) return;
+  if (bank > 1 || !data || start >= 256) return;
   auto& c = g_inline_consts;
   c.pending_ptr = data;
   c.pending_bank = bank;
   c.pending_start = start;
-  c.pending_count = count;
+  c.pending_count = std::min(count, 256u - start);
 }
 
 void OnSetConstants(uint32_t bank, uint32_t start, uint32_t count) {
   FlushInlineConstants();
   auto& c = g_inline_consts;
-  if (!c.any || bank > 1) return;
-  for (uint32_t i = start; i < start + count && i < 256; i++) c.valid[bank][i] = false;
+  if (!c.any || bank > 1 || start >= 256) return;
+  const uint32_t end = start + std::min(count, 256u - start);
+  for (uint32_t i = start; i < end; i++) {
+    if (c.valid[bank][i]) {
+      c.valid[bank][i] = false;
+      c.valid_count--;
+    }
+  }
+  c.any = c.valid_count > 0;
 }
 
 void OnFlushConstants(uint32_t bank, uint64_t dirty_mask) {
@@ -249,7 +267,13 @@ void OnFlushConstants(uint32_t bank, uint64_t dirty_mask) {
   if (!c.any || bank > 1) return;
   for (uint32_t group = 0; group < 64; group++)
     if (dirty_mask & (1ull << (63 - group)))
-      for (uint32_t r = 4 * group; r < 4 * group + 4; r++) c.valid[bank][r] = false;
+      for (uint32_t r = 4 * group; r < 4 * group + 4; r++) {
+        if (c.valid[bank][r]) {
+          c.valid[bank][r] = false;
+          c.valid_count--;
+        }
+      }
+  c.any = c.valid_count > 0;
 }
 
 void OnSetVertexShader(uint32_t, uint32_t shader) { g_bound.vertex_shader = shader; }
@@ -439,19 +463,26 @@ template <class Push>
 static void SnapshotDrawData(DrawCommand& d, Push&& push) {
   auto* mem = REX_KERNEL_MEMORY();
   uint32_t first = d.start, last = d.start + d.count;  // vertices [first, last)
+  if (last < first) return;
   if (d.indexed) {
     uint32_t isz = d.index32 ? 4 : 2;
     const uint8_t* ip = d.index_address ? mem->TranslatePhysical(d.index_address) : nullptr;
     first = ~0u, last = 0;
-    if (ip && uint64_t(d.start + d.count) * isz <= d.index_size) {
+    if (ip && uint64_t(d.start) + d.count <= d.index_size / isz) {
       ip += size_t(d.start) * isz;
       d.snap_index = push(ip, d.count * isz);
       d.snap_index_size = d.count * isz;
       for (uint32_t i = 0; i < d.count; i++) {
         uint32_t v = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
-        if (isz == 4 || v != 0xFFFF) first = std::min(first, v), last = std::max(last, v + 1);
+        if (isz == 4 ? v != 0xFFFFFFFFu : v != 0xFFFFu) first = std::min(first, v), last = std::max(last, v + 1);
       }
-      if (first < last) first += uint32_t(d.base_vertex), last += uint32_t(d.base_vertex);
+      if (first < last) {
+        const int64_t bfirst = int64_t(first) + d.base_vertex, blast = int64_t(last) + d.base_vertex;
+        if (bfirst >= 0 && blast > bfirst && blast <= 0xFFFFFFFFll)
+          first = uint32_t(bfirst), last = uint32_t(blast);
+        else
+          first = 0, last = 0;
+      }
     }
   }
   if (first < last && last - first <= (1u << 20)) {
@@ -461,8 +492,9 @@ static void SnapshotDrawData(DrawCommand& d, Push&& push) {
       const auto& sb = d.streams[s];
       if (!sb.address || !sb.stride || sb.size <= sb.offset) continue;
       uint64_t lo = uint64_t(first) * sb.stride, hi = std::min<uint64_t>(uint64_t(last) * sb.stride, sb.size - sb.offset);
-      if (lo >= hi) { d.snap_vertices = 0; break; }
-      d.snap_stream[s] = push(mem->TranslatePhysical(sb.address + sb.offset) + lo, uint32_t(hi - lo));
+      const uint8_t* sp = mem->TranslatePhysical(sb.address + sb.offset);
+      if (!sp || lo >= hi) { d.snap_vertices = 0; break; }
+      d.snap_stream[s] = push(sp + lo, uint32_t(hi - lo));
       d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
     }
   }
@@ -522,6 +554,7 @@ struct alignas(64) RecordedDraws {
 static RecordedDraws g_recorded;
 static std::atomic<uint32_t>& g_recorded_draws = g_recorded.count;
 static std::atomic<uint32_t> g_fence_address{0};  // guest physical, where the GPU writes the fence
+static std::atomic<bool> g_renderer_failed{false};
 static constexpr uint32_t kDevFence = 11036;      // next fence value (InsertFence 8380E440)
 static constexpr uint32_t kDevFenceDone = 11024;  // -> where the GPU writes the completed fence
 static struct {
@@ -952,8 +985,24 @@ void FenceCopiesRecorded(uint64_t frame) {
 // Constant bytes per kind (fetch, vs, ps): {compared, copied}, logged every 300 frames.
 static uint64_t g_copy_bytes[3][2];
 
+void OnRendererFailed() {
+  g_renderer_failed.store(true, std::memory_order_release);
+  {
+    std::lock_guard lock(g_copy_mutex);
+    {
+      std::lock_guard in_lock(g_incoming_mutex);
+      g_incoming_copies.clear();
+    }
+    g_pending_copies.clear();
+    g_fence_arenas.clear();
+    g_fence_copies.clear();
+    g_copy_floor = UINT64_MAX;
+  }
+  g_copy_cv.notify_all();
+}
+
 static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive, int32_t base_vertex,
-                               uint32_t start, uint32_t count) {
+                               uint32_t start, uint32_t count, bool is_inline = false) {
 #if defined(__ANDROID__)
   // The thread placement (android_threads.cpp) treats the game's render thread on its own.
   if (thread_local bool told = false; !told) {
@@ -973,6 +1022,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   }
   const uint8_t* dev = Guest(device);
   DrawCommand d;
+  d.is_inline = is_inline;
   d.indexed = indexed;
   d.primitive = primitive;
   d.base_vertex = base_vertex;
@@ -1014,7 +1064,11 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.fetch = push_or_share(dev + d3d::kDevFetchConstants, kFetchSize, prev ? &prev->fetch : nullptr, 0);
   FlushInlineConstants();
   // Constants the D3D shadow does not hold yet (written by inline PM4 packets) are patched in.
-  auto push_constants = [&](uint32_t bank, const uint8_t* shadow, const ConstantUse& use, const uint32_t* previous) {
+  auto push_constants = [&](uint32_t bank, const uint8_t* shadow, const ConstantUse& use,
+                            const ConstantUse* prev_use, const uint32_t* previous) {
+    uint32_t bytes = 0;
+    for (const auto& run : use.runs) bytes += 16 * run.count;
+    if (!bytes) return 0u;
     const uint8_t* src = shadow;
     alignas(16) uint8_t patched[kAluSize];
     if (g_inline_consts.any) {
@@ -1024,10 +1078,8 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
           if (g_inline_consts.valid[bank][i]) std::memcpy(patched + 16 * i, g_inline_consts.data[bank][i], 16);
       src = patched;
     }
-    uint32_t bytes = 0;
-    for (const auto& run : use.runs) bytes += 16 * run.count;
     g_copy_bytes[1 + bank][0] += bytes;
-    if (previous) {
+    if (previous && prev_use == &use) {
       const uint8_t* old = g_packet.At(*previous);
       bool same = true;
       for (const auto& run : use.runs)
@@ -1050,8 +1102,10 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.ps_const_count = uint16_t(ps_use.count);
   d.vs_use = &vs_use;
   d.ps_use = &ps_use;
-  d.vs_consts = push_constants(0, dev + d3d::kDevVsConstants, vs_use, prev ? &prev->vs_consts : nullptr);
-  d.ps_consts = push_constants(1, dev + d3d::kDevPsConstants, ps_use, prev ? &prev->ps_consts : nullptr);
+  d.vs_consts = push_constants(0, dev + d3d::kDevVsConstants, vs_use, prev ? prev->vs_use : nullptr,
+                               prev ? &prev->vs_consts : nullptr);
+  d.ps_consts = push_constants(1, dev + d3d::kDevPsConstants, ps_use, prev ? prev->ps_use : nullptr,
+                               prev ? &prev->ps_consts : nullptr);
   // --gtav_native_dump_on_collapse: wind-animated tree leaf draws (VS AF15EF63) whose
   // _globalEntityScale (c232) has z = 0 collapse to a point (black tree "orbs"). OnCaptureSwap
   // requests a frame dump once that lasts (to compare with the emulator in shadow mode).
@@ -1093,15 +1147,13 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
+  if (uint32_t done = be32(dev + kDevFenceDone)) {
+    const uint32_t address = GuestPhysical(done);
+    if (g_fence_address.load(std::memory_order_relaxed) != address) g_fence_address = address;
+  }
   if (REXCVAR_GET(gtav_native_snapshot_draws) && !d.is_inline) {
     SnapshotDrawData(d, [](const uint8_t* data, uint32_t size) { return g_packet.Push(data, size); });
-  } else if (!d.is_inline && REXCVAR_GET(gtav_native_fence_copy)) {
-    // (Stored only when it changes, which is once: a store per draw kept the line in this
-    // thread's hands, and the command processor reads it at every fence.)
-    if (uint32_t done = be32(dev + kDevFenceDone)) {
-      const uint32_t address = GuestPhysical(done);
-      if (g_fence_address.load(std::memory_order_relaxed) != address) g_fence_address = address;
-    }
+  } else if (!d.is_inline && REXCVAR_GET(gtav_native_fence_copy) && !g_renderer_failed.load(std::memory_order_acquire)) {
     PendingCopy p{GuestFrame(), uint32_t(g_packet.draws.size()), be32(dev + kDevFence), d.indexed, d.index32,
                   d.base_vertex, d.start, d.count, d.index_address, d.index_size, {}};
     std::copy(std::begin(d.streams), std::end(d.streams), p.streams);
@@ -1120,9 +1172,8 @@ static uint32_t g_inline_ptr = 0, g_inline_bytes = 0;
 
 void OnBeginVertices(uint32_t device, uint32_t primitive, uint32_t count, uint32_t stride, uint32_t data) {
   g_inline_draw = -1;
-  DrawCommand* d = RecordDraw(device, false, primitive, 0, 0, count);
+  DrawCommand* d = RecordDraw(device, false, primitive, 0, 0, count, true);
   if (!d || !data) return;
-  d->is_inline = true;
   d->streams[0] = {0, count * stride, 0, stride, 2};
   g_inline_draw = int64_t(g_packet.draws.size() - 1);
   g_inline_ptr = data;
@@ -1163,9 +1214,8 @@ void OnBeginIndexedVertices(uint32_t device, uint32_t primitive, int32_t base_ve
   FlushIndexedVertices();
   const uint8_t* dev = Guest(device);
   uint32_t vertices = be32(dev + d3d::kDevUpVertices), indices = be32(dev + d3d::kDevUpIndices);
-  DrawCommand* d = RecordDraw(device, true, primitive, base_vertex, 0, index_count);
+  DrawCommand* d = RecordDraw(device, true, primitive, base_vertex, 0, index_count, true);
   if (!d || !vertices || !indices) return;
-  d->is_inline = true;
   d->index32 = (index_format & 4) != 0;
   d->index_address = 0;
   d->index_size = 0;
@@ -1405,6 +1455,10 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
       d.ps_consts = blob(d.ps_consts, kAluSize);
       if (d.inline_size) d.inline_vertices = blob(d.inline_vertices, d.inline_size);
       if (d.inline_index_size) d.inline_indices = blob(d.inline_indices, d.inline_index_size);
+      d.snap_vertices = 0;
+      d.snap_index_size = 0;
+      std::memset(d.snap_stream, 0, sizeof(d.snap_stream));
+      d.snap_index = 0;
       dst.commands.push_back({c.kind, uint32_t(dst.draws.size()), pm4});
       dst.draws.push_back(d);
       break;
@@ -1467,10 +1521,12 @@ void OnCommandBufferRun(uint32_t device, uint32_t write_before, uint32_t write_a
   FlushIndexedVertices();
   if (!Active() || !write_before || write_after <= write_before || write_after - write_before > 4096) return;
   const uint8_t* p = Guest(write_before);
+  if (!p) return;
   for (uint32_t at = 0; at + 12 <= write_after - write_before; at += 4) {
     if (be32(p + at) != 0xC0013F00) continue;  // PM4 type 3 INDIRECT_BUFFER, 2 dwords
     uint32_t begin = be32(p + at + 4), dwords = be32(p + at + 8) & 0xFFFFF;
     uint32_t end = begin + dwords * 4;
+    if (end <= begin) continue;
     g_buffer_stats.runs++;
     RecordedBuffer& b = BufferFor(begin, end);
     g_buffer_stats.recorded += TakeRecorded(begin, end, b.packet);
@@ -1484,6 +1540,7 @@ void OnCommandBufferRun(uint32_t device, uint32_t write_before, uint32_t write_a
 void OnCaptureSwap(uint32_t front_buffer) {
   linux_threads::Note(linux_threads::kD3D);
   FlushIndexedVertices();
+  g_inline_draw = -1;
   // Commands recorded this frame into known buffers that did not run yet: they run later.
   for (auto& b : g_buffers) {
     FramePacket fresh;
@@ -1492,13 +1549,15 @@ void OnCaptureSwap(uint32_t front_buffer) {
       b.packet = std::move(fresh);
     }
   }
-  if (g_buffer_stats.frames % 300 == 299 && g_query_stats.issued) {
+  if (g_buffer_stats.frames % 300 == 299) {
     std::lock_guard lock(g_query_mutex);
-    REXLOG_INFO("[native] occlusion queries per 300 frames: {} issued, results {} native, {} a few frames old, "
-                "{} not ready yet, {} fell back to the command processor ({} query objects)",
-                g_query_stats.issued, g_query_stats.native, g_query_stats.stale, g_query_stats.pending,
-                g_query_stats.fallback, g_queries.size());
-    g_query_stats = {};
+    if (g_query_stats.issued) {
+      REXLOG_INFO("[native] occlusion queries per 300 frames: {} issued, results {} native, {} a few frames old, "
+                  "{} not ready yet, {} fell back to the command processor ({} query objects)",
+                  g_query_stats.issued, g_query_stats.native, g_query_stats.stale, g_query_stats.pending,
+                  g_query_stats.fallback, g_queries.size());
+      g_query_stats = {};
+    }
   }
   if (g_buffer_stats.frames % 300 == 299) {
     auto kb = [](uint64_t b) { return b / 300 / 1024; };
@@ -1530,7 +1589,7 @@ void OnCaptureSwap(uint32_t front_buffer) {
   g_packet.front_buffer = front_buffer;
   if (REXCVAR_GET(gtav_native) == "on") NoteGuestSwap(frame);
   {
-    static size_t max_bytes = 0, max_draws = 0, max_inline = 0;
+    static size_t max_bytes = 0, max_draws = 0;
     max_bytes = std::max(max_bytes, g_packet.arena.size());
     max_draws = std::max(max_draws, g_packet.draws.size());
     if (frame % 300 == 0) {
@@ -1569,7 +1628,8 @@ static void StoreFence(uint32_t address, uint32_t value, uint32_t endian) {
     case 2: value = __builtin_bswap32(value); break;
     case 3: value = (value << 16) | (value >> 16); break;
   }
-  std::memcpy(REX_KERNEL_MEMORY()->TranslatePhysical(address), &value, 4);
+  if (uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(address))
+    __atomic_store_n(reinterpret_cast<uint32_t*>(p), value, __ATOMIC_RELEASE);
 }
 
 // Releases every held-back fence (command processor thread: idle, or before its swap).
@@ -1598,7 +1658,7 @@ extern "C" GTAV_HOOK_EXPORT uint32_t rex_skip_rendering_fence(uint32_t address, 
   g_fence_latest = value;
   g_fence_endian = endian;
   uint32_t lag = uint32_t(std::max(0, REXCVAR_GET(gtav_native_fence_lag))) * 2;  // the kick adds 2
-  uint32_t target = value - lag;
+  uint32_t target = (!g_fence_any && value < lag) ? 0u : (value - lag);
   if (!g_fence_any || int32_t(target - g_fence_written) > 0) g_fence_written = target;
   g_fence_any = true;
   FenceReached(g_fence_written);

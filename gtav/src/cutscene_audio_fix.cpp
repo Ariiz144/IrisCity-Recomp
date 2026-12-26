@@ -41,11 +41,20 @@ struct Watch {
 Watch g_watch[2];
 
 bool StreamDone(const uint8_t* base, int32_t slot_index, Watch& w, bool* stalled) {
-  if (slot_index < 0) return true;
+  if (slot_index < 0 || slot_index >= 2) {
+    w = {};
+    return true;
+  }
   uint32_t s = be32(base, kStreamSlots + 4 * uint32_t(slot_index));
-  if (s < 0xC0000000 || s >= 0xE0000000) return true;  // free / not a stream
+  if (s < 0xC0000000 || s >= 0xE0000000) {
+    w = {};
+    return true;  // free / not a stream
+  }
   uint32_t pos = be32(base, s + 124), end = be32(base, s + 136);
-  if (end != 0 && pos >= end) return true;
+  if (end != 0 && pos >= end) {
+    w = {};
+    return true;
+  }
   const auto now = std::chrono::steady_clock::now();
   if (w.stream != s || w.pos != pos) {
     w = {s, pos, now};
@@ -108,6 +117,7 @@ REX_HOOK_RAW(sub_831BE380) {
   for (auto& e : seen)
     if (e.obj == obj) s = &e;
   if (!s) {
+    if (seen.size() >= 64) seen.clear();
     seen.push_back({obj, now, {}});
     s = &seen.back();
   }
@@ -119,7 +129,10 @@ REX_HOOK_RAW(sub_831BE380) {
     const uint32_t slot = obj + 2632 + i * 40;
     const uint32_t pb = be32(base, slot);
     uint32_t hw = 0;
-    if (pb) hw = be32(base, be32(base, pb + 8) + 64);
+    if (pb) {
+      const uint32_t pb8 = be32(base, pb + 8);
+      if (pb8) hw = be32(base, pb8 + 64);
+    }
     line += fmt::format(" slot{} pb {:08X} hw {:08X} end {} f12 {} f16 {} pos {} f32 {} |", i, pb, hw, be32(base, slot + 8),
                         be32(base, slot + 12), be32(base, slot + 16), be32(base, slot + 20), be32(base, slot + 32));
   }

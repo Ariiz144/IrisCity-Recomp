@@ -34,10 +34,13 @@ float PSDepth(float4 position : SV_Position) : SV_Target {
     if (g_Push.Mode == 2) {
         // D24FS8 source: the Xbox stores depth as 20e4 (20-bit mantissa, truncated, as Xenia's
         // default), and GTA's shadow bias is tuned to it; the host keeps 32-bit floats.
+        if (!isfinite(d)) d = 1.0;
         if (d >= 6.103515625e-5)  // 2^-14, smallest normal 20e4
             d = asfloat(asuint(min(d, 1.99999988)) & ~7u);
         else
             d = floor(d * 17179869184.0) / 17179869184.0;  // denormal step 2^-34
+    } else if (!isfinite(d)) {
+        d = 1.0;
     }
     return d;
 }
@@ -50,7 +53,7 @@ uint Float32To7e3(float f) {
     if (f >= 31.875) return 0x3FF;
     uint u = asuint(f);
     if (u < 0x3E800000) {
-        u = (0x800000 | (u & 0x7FFFFF)) >> (125 - (u >> 23));
+        u = (0x800000 | (u & 0x7FFFFF)) >> min(125 - (u >> 23), 24);
     } else {
         u += 0xC2000000;
     }
@@ -170,7 +173,7 @@ float4 PSAlpha(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 // load and shared CPU+GPU thermal draw while preserving crisp edges.
 // Push constants: TextureIndex = source tex, SamplerIndex = linear sampler, Scale = sharpness [0..1].
 float FsrLuma(float3 c) {
-    return 0.5 * c.b + 0.5 * c.r + c.g;  // FSR approximate luminance (2 * luma)
+    return 0.25 * c.b + 0.25 * c.r + 0.5 * c.g;  // normalized approximate luminance [0, 1]
 }
 
 float3 EvalFsrRcas(uint texIdx, uint sampIdx, float2 uv, float sharpness) {
@@ -195,11 +198,11 @@ float3 EvalFsrRcas(uint texIdx, uint sampIdx, float2 uv, float sharpness) {
     float3 base = lerp(e, soft, 0.06 * (1.0 - edgeStrength));
 
     // RCAS robust contrast-adaptive sharpening (clamped to prevent ringing).
-    float mnL = min(min(min(dL, fL), min(bL, hL)), eL);
-    float mxL = max(max(max(dL, fL), max(bL, hL)), eL);
+    float mnL = saturate(min(min(min(dL, fL), min(bL, hL)), eL));
+    float mxL = saturate(max(max(max(dL, fL), max(bL, hL)), eL));
     float peak = -1.0 / lerp(8.0, 5.0, saturate(sharpness));
     float hitMin = mnL / max(4.0 * mxL, 1e-4);
-    float hitMax = (1.0 - mxL) / max(4.0 * mnL - 4.0, -1e-4);
+    float hitMax = (1.0 - mxL) / min(4.0 * mnL - 4.0, -1e-4);
     float lobe = max(-hitMin, hitMax);
     lobe = clamp(lobe, peak, 0.0);
 

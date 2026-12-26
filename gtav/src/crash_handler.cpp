@@ -111,9 +111,41 @@ const bool kPtracerAllowed = (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0)
 void WriteStack(const char* reason, const char* detail) {
   int fd = ::open("crash.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) return;
-  char line[512];
-  int n = std::snprintf(line, sizeof(line), "%s%s%s\n", reason, detail ? ": " : "", detail ? detail : "");
-  (void)!::write(fd, line, size_t(n));
+  auto write_str = [&](const char* s) {
+    if (!s) return;
+    size_t len = 0;
+    while (s[len]) len++;
+    (void)!::write(fd, s, len);
+  };
+  auto write_hex = [&](uintptr_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char buf[18];
+    int pos = 18;
+    if (v == 0) buf[--pos] = '0';
+    while (v) {
+      buf[--pos] = kHex[v & 0xF];
+      v >>= 4;
+    }
+    (void)!::write(fd, buf + pos, size_t(18 - pos));
+  };
+  auto write_dec = [&](int v) {
+    char buf[16];
+    int pos = 16;
+    unsigned uv = v < 0 ? unsigned(-v) : unsigned(v);
+    if (uv == 0) buf[--pos] = '0';
+    while (uv) {
+      buf[--pos] = char('0' + (uv % 10));
+      uv /= 10;
+    }
+    if (v < 0) buf[--pos] = '-';
+    (void)!::write(fd, buf + pos, size_t(16 - pos));
+  };
+  write_str(reason);
+  if (detail) {
+    write_str(": ");
+    write_str(detail);
+  }
+  write_str("\n");
   void* frames[64];
   int count = backtrace(frames, 64);
   for (int i = 0; i < count; i++) {
@@ -124,9 +156,19 @@ void WriteStack(const char* reason, const char* detail) {
       module = info.dli_fname;
       offset = uintptr_t(frames[i]) - uintptr_t(info.dli_fbase);
     }
-    n = std::snprintf(line, sizeof(line), "  #%d %p %s+0x%zx %s\n", i, frames[i], module, size_t(offset),
-                      info.dli_sname ? info.dli_sname : "");
-    (void)!::write(fd, line, size_t(n));
+    write_str("  #");
+    write_dec(i);
+    write_str(" 0x");
+    write_hex(uintptr_t(frames[i]));
+    write_str(" ");
+    write_str(module);
+    write_str("+0x");
+    write_hex(offset);
+    if (info.dli_sname) {
+      write_str(" ");
+      write_str(info.dli_sname);
+    }
+    write_str("\n");
   }
   ::close(fd);
 }

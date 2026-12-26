@@ -173,6 +173,7 @@ void Init() {
   }
   g_pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
   if (g_pagemap < 0) {
+    close(uffd);
     REXLOG_INFO("[native] write watch off: no /proc/self/pagemap ({})", std::strerror(errno));
     return;
   }
@@ -190,7 +191,7 @@ void Init() {
 // with `epoch` and protects them again in the same call. Otherwise only counts them (Pending).
 bool ScanView(const View& v, uint64_t start, uint64_t end, bool protect, uint64_t epoch) {
   thread_local page_region regions[4096];
-  auto* mem = REX_KERNEL_MEMORY();
+  uint64_t marked = 0;
   while (start < end) {
     pm_scan_arg a{};
     a.size = sizeof(a);
@@ -205,6 +206,7 @@ bool ScanView(const View& v, uint64_t start, uint64_t end, bool protect, uint64_
     if (n < 0) {
       static int logged = 0;
       if (logged++ < 5) REXLOG_INFO("[native] write watch: PAGEMAP_SCAN failed ({})", std::strerror(errno));
+      if (marked) g_pages.fetch_add(marked, std::memory_order_relaxed);
       return false;
     }
     for (long i = 0; i < n; i++) {
@@ -214,7 +216,7 @@ bool ScanView(const View& v, uint64_t start, uint64_t end, bool protect, uint64_
         uint32_t first = physical >> kPageShift;
         uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + bytes - 1) >> kPageShift, kPages - 1));
         for (uint32_t p = first; p <= last; p++)
-          if (Interesting(p)) g_page_epoch[p].store(epoch, std::memory_order_release), g_pages++;
+          if (Interesting(p)) g_page_epoch[p].store(epoch, std::memory_order_release), marked++;
       } else {
         g_found += bytes >> kPageShift;  // Pending(): written since the last harvest
       }
@@ -222,6 +224,7 @@ bool ScanView(const View& v, uint64_t start, uint64_t end, bool protect, uint64_
     if (a.walk_end <= start) break;
     start = a.walk_end;
   }
+  if (marked) g_pages.fetch_add(marked, std::memory_order_relaxed);
   return true;
 }
 #elif GTAV_WW_PAGEPROT
@@ -296,12 +299,10 @@ bool HarvestSpan(const View& v, uint64_t start, uint64_t end, uint64_t epoch) {
     long n = ioctl(g_pagemap, PAGEMAP_SCAN, &a);
     if (n < 0) return false;
     uint64_t walk_end = a.walk_end;
-    // Copy the regions out: ScanView below reuses its own buffer.
-    thread_local page_region found[4096];
-    std::copy(regions, regions + n, found);
+    // ScanView uses its own thread_local regions buffer, so iterate `regions` directly.
     for (long i = 0; i < n; i++) {
-      uint32_t first = uint32_t(view_physical + ((found[i].start - base) >> 0)) >> kPageShift;
-      uint32_t last = uint32_t(std::min<uint64_t>((view_physical + (found[i].end - base) - 1) >> kPageShift, kPages - 1));
+      uint32_t first = uint32_t(view_physical + (regions[i].start - base)) >> kPageShift;
+      uint32_t last = uint32_t(std::min<uint64_t>((view_physical + (regions[i].end - base) - 1) >> kPageShift, kPages - 1));
       for (uint32_t p = first; p <= last;) {
         if (!(g_interest[p >> 6] >> (p & 63))) {  // skip uninteresting pages, a word at a time
           p = (p | 63) + 1;
@@ -368,9 +369,19 @@ void HarvestOne(uint32_t i, uint64_t epoch) {
 // setup and the first draws' other work (11-15 profile: the scan of one view on the render thread
 // plus the wait were 6% of it).
 struct HarvestHelpers {
-  std::atomic<uint32_t> generation{0}, done{0};
+  std::atomic<uint32_t> generation{0}, done{0}, target{0};
+  std::atomic<uint32_t> active_mask{0};
   std::atomic<uint64_t> epoch{0};
+  std::atomic<bool> stop{false};
   std::vector<std::thread> threads;
+  ~HarvestHelpers() {
+    stop.store(true, std::memory_order_release);
+    active_mask.store(~0u, std::memory_order_release);
+    generation.fetch_add(1, std::memory_order_acq_rel);
+    generation.notify_all();
+    for (auto& t : threads)
+      if (t.joinable()) t.join();
+  }
   void Start() {
     for (uint32_t i = 0; i < g_view_count; i++)
       threads.emplace_back([this, i] {
@@ -378,22 +389,45 @@ struct HarvestHelpers {
         uint32_t seen = 0;
         for (;;) {
           generation.wait(seen, std::memory_order_acquire);
+          if (stop.load(std::memory_order_acquire)) return;
           seen = generation.load(std::memory_order_acquire);
+          if (!(active_mask.load(std::memory_order_acquire) & (1u << i))) continue;
           HarvestOne(i, epoch.load(std::memory_order_acquire));
-          done.fetch_add(1, std::memory_order_acq_rel);
-          done.notify_all();
+          const uint32_t need = target.load(std::memory_order_acquire);
+          if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == need) done.notify_all();
         }
       });
-    for (auto& t : threads) t.detach();
   }
-  void Run(uint64_t e) {  // kicks the helpers; Wait() blocks until every view is scanned
+  void Run(uint64_t e) {  // kicks helpers only for views that hold interesting pages
+    constexpr uint32_t kBlockPages = 512, kBlockWords = kBlockPages / 64;
+    uint32_t mask = 0, need = 0;
+    for (uint32_t i = 0; i < g_view_count; i++) {
+      const View& v = g_views[i];
+      uint32_t fb = v.physical / (kBlockPages << kPageShift);
+      uint32_t lb = uint32_t((uint64_t(v.physical) + v.size - 1) / (kBlockPages << kPageShift));
+      bool has = false;
+      for (uint32_t b = fb; b <= lb && !has; b++)
+        for (uint32_t w = 0; w < kBlockWords; w++)
+          if (g_interest[b * kBlockWords + w]) {
+            has = true;
+            break;
+          }
+      if (has) {
+        mask |= (1u << i);
+        need++;
+      }
+    }
     done.store(0, std::memory_order_release);
+    target.store(need, std::memory_order_release);
+    active_mask.store(mask, std::memory_order_release);
+    if (!need) return;
     epoch.store(e, std::memory_order_release);
     generation.fetch_add(1, std::memory_order_acq_rel);
     generation.notify_all();
   }
   void Wait() {
-    for (uint32_t d; (d = done.load(std::memory_order_acquire)) < threads.size();) done.wait(d);
+    const uint32_t need = target.load(std::memory_order_acquire);
+    for (uint32_t d; (d = done.load(std::memory_order_acquire)) < need;) done.wait(d);
   }
 };
 HarvestHelpers g_helpers;
@@ -499,14 +533,14 @@ bool Pending(uint32_t physical, uint32_t size) {
   if (!g_ready || !size) return false;
   Settle();
   physical &= kPhysicalSize - 1;
-  auto* mem = REX_KERNEL_MEMORY();
   std::lock_guard lock(g_watch_mutex);
   g_found = 0;
   for (uint32_t i = 0; i < g_view_count; i++) {
     const View& v = g_views[i];
     uint32_t view_physical = v.physical;
     uint64_t lo = std::max<uint64_t>(physical & ~0xFFFu, view_physical);
-    uint64_t hi = std::min<uint64_t>(uint64_t(physical) + size, uint64_t(view_physical) + v.size);
+    uint64_t hi = std::min<uint64_t>((uint64_t(physical) + size + 0xFFFu) & ~0xFFFull,
+                                     uint64_t(view_physical) + v.size);
     if (lo >= hi) continue;
     uint64_t host = reinterpret_cast<uintptr_t>(v.host) - view_physical;
     ScanView(v, host + lo, host + hi, false, 0);
