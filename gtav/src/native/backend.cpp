@@ -3404,6 +3404,14 @@ struct Backend::Impl {
     upload.device = dev;
     buffer_slabs.device = dev;
     for (auto& p : parked) p.upload.device = dev;
+#if !GTAV_MOBILE
+    // BeginFrame/EndFrame both swap `upload` with `parked[slot].upload`, so `upload` starts as
+    // an empty placeholder and only the kFramesInFlight parked rings ever hold chunks (2 x 64 MB).
+    for (auto& p : parked) {
+      p.upload.Allocate(0);
+      p.upload.Reset();
+    }
+#endif
     RenderDescriptorSetBuilder set;
     set.begin();
     set.addTexture(0, kTextureDescriptors);
@@ -4899,9 +4907,11 @@ struct Backend::Impl {
   uint64_t stat_pipeline_binds = 0;  // vkCmdBindPipeline calls (5% of the render thread in the driver, 11-15)
   uint32_t prof_frames = 0;
   uint64_t tstats_watched_buffers = 0;
+  uint64_t const_hits_total = 0, const_misses_total = 0, shared_hits_total = 0, const_bytes_total = 0;
 
   // The guest's ALU constants are big-endian: byte-swapped 16 bytes at a time into upload memory.
   // The capture shares a block between consecutive draws with equal constants (same offset).
+  // Kept to one entry per bank (L1-hot); Phase D keeps tight desktop upload sizing.
   struct LastConstants {
     uint32_t offset = 0;
     const ConstantUse* use = nullptr;
@@ -5043,6 +5053,7 @@ struct Backend::Impl {
     uint64_t snap_hits = 0, snap_misses = 0, rect_hits = 0, rect_misses = 0;
     uint64_t prehash_hits = 0, prehash_late = 0, prehash_misses = 0;
     uint64_t watched_buffers = 0;
+    uint64_t const_hits = 0, const_misses = 0, shared_hits = 0, const_bytes = 0;
     void BeginFrame(bool profile) {
       draw_state = DrawState{};
       last_vs.valid = last_ps.valid = false;  // upload memory is per frame
@@ -5370,10 +5381,13 @@ struct Backend::Impl {
     dump_draws.push_back(uint32_t(d.ps_ucode_hash >> 32));
     const size_t at = dump_draws.size();
     dump_draws.resize(at + 2048);
-    const uint8_t *vsrc = f.At(d.vs_consts), *psrc = f.At(d.ps_consts);
+    const uint8_t *vsrc = d.vs_consts ? f.At(d.vs_consts) : nullptr,
+                  *psrc = d.ps_consts ? f.At(d.ps_consts) : nullptr;
+    const uint32_t vwords = vsrc ? std::min<uint32_t>(1024u, uint32_t(d.vs_const_count) * 4u) : 0u;
+    const uint32_t pwords = psrc ? std::min<uint32_t>(1024u, uint32_t(d.ps_const_count) * 4u) : 0u;
     for (uint32_t i = 0; i < 1024; i++) {
-      dump_draws[at + i] = be32(vsrc + 4 * i);
-      dump_draws[at + 1024 + i] = be32(psrc + 4 * i);
+      dump_draws[at + i] = i < vwords ? be32(vsrc + 4 * i) : 0u;
+      dump_draws[at + 1024 + i] = i < pwords ? be32(psrc + 4 * i) : 0u;
     }
     float c39[4];
     std::memcpy(c39, &dump_draws[at + 1024 + 39 * 4], sizeof(c39));
@@ -5995,11 +6009,25 @@ struct Backend::Impl {
   }
 
   // The guest's ALU constants, byte-swapped into upload memory. Only the registers the shader
-  // reads (`use`, all when null) are swapped: the rest of the block is undefined.
+  // reads (`use`, all when null) are swapped; Phase D sizes desktop uploads to the shader's
+  // highest used register (`max_reg * 16`, 256-B aligned).
   GTAV_SWAP16_TARGET UploadAllocation ConstantUpload(RecordContext& rc, const uint8_t* src, uint32_t offset,
                                                     const ConstantUse* use, LastConstants& last) {
-    if (last.valid && last.offset == offset && (last.use == use || !last.use)) return last.gpu;
-    auto a = ContextUpload(rc, kAluSize);
+    if (!offset || (use && use->runs.empty())) return UploadAllocation{};
+    if (last.valid && last.offset == offset && (last.use == use || !last.use)) {
+      rc.const_hits++;
+      return last.gpu;
+    }
+    const uint32_t max_reg = use ? std::min<uint32_t>(use->count, 256u) : 256u;
+    if (!max_reg) return UploadAllocation{};
+    rc.const_misses++;
+#if GTAV_MOBILE
+    const uint32_t alloc_bytes = kAluSize;
+#else
+    const uint32_t alloc_bytes = std::max<uint32_t>(256u, (max_reg * 16u + 255u) & ~255u);
+#endif
+    rc.const_bytes += alloc_bytes;
+    auto a = ContextUpload(rc, alloc_bytes);
     auto run = [&](uint32_t first, uint32_t count) { SwapWords(a.cpu + first * 16, src + first * 16, count * 16); };
     if (use)
       for (const auto& r : use->runs) run(r.first, r.count);
@@ -6489,17 +6517,21 @@ struct Backend::Impl {
     UploadAllocation shared;
     if (same_shared) {
       shared = rc.last_shared.gpu;
+      rc.shared_hits++;
     } else {
       const uint32_t shared_bytes = rec.indirect ? kSharedConstantsSize : kIndirectFetchRecords;
       if (const_reuse && rc.last_shared.valid && rc.last_shared.indirect == rec.indirect &&
           std::memcmp(rc.last_shared.cpu[rc.last_shared.cur], shared_cpu, shared_bytes) == 0) {
         shared = rc.last_shared.gpu;
+        rc.shared_hits++;
       } else {
         // Mobile UBO descriptors expect kSharedConstantsSize (1792 B); desktop reads via device address.
 #if GTAV_MOBILE
         shared = ContextUpload(rc, kSharedConstantsSize);
+        rc.const_bytes += kSharedConstantsSize;
 #else
         shared = ContextUpload(rc, shared_bytes);
+        rc.const_bytes += shared_bytes;
 #endif
         std::memcpy(shared.cpu, shared_cpu, shared_bytes);
         rc.last_shared.cur ^= 1;  // the block just built becomes the one to compare against
@@ -6638,6 +6670,10 @@ struct Backend::Impl {
     rect_hits += rc.rect_hits, rect_misses += rc.rect_misses;
     prehash_hits += rc.prehash_hits, prehash_late += rc.prehash_late, prehash_misses += rc.prehash_misses;
     tstats_watched_buffers += rc.watched_buffers;
+    const_hits_total += rc.const_hits;
+    const_misses_total += rc.const_misses;
+    shared_hits_total += rc.shared_hits;
+    const_bytes_total += rc.const_bytes;
     buffer_bytes_total += rc.buffer_bytes;
     snap_bytes_total += rc.snap_bytes;
     for (auto& b : rc.dead_buffers) dead_buffers.push_back(std::move(b));
@@ -6657,6 +6693,7 @@ struct Backend::Impl {
     rc.snap_hits = rc.snap_misses = rc.rect_hits = rc.rect_misses = 0;
     rc.prehash_hits = rc.prehash_late = rc.prehash_misses = 0;
     rc.watched_buffers = 0;
+    rc.const_hits = rc.const_misses = rc.shared_hits = rc.const_bytes = 0;
     rc.buffer_bytes = rc.snap_bytes = 0;
   }
 
@@ -8216,6 +8253,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                     t.watched / n, s.tstats_watched_buffers / n, ws.pages / n, ws.ms / n);
         s.tstats_watched_buffers = 0;
       }
+      REXLOG_INFO("[nvn-phaseD] const_hits={:.1f}/f const_misses={:.1f}/f shared_hits={:.1f}/f upload_kb={:.0f}/f",
+                  s.const_hits_total / n, s.const_misses_total / n, s.shared_hits_total / n,
+                  s.const_bytes_total / n / 1024.0);
+      s.const_hits_total = s.const_misses_total = s.shared_hits_total = s.const_bytes_total = 0;
       s.slot_memo_hits = 0;
       s.block_memo_hits = 0;
       t = {};

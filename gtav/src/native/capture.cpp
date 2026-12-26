@@ -927,8 +927,9 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       if (same) return *previous;
     }
     g_copy_bytes[1 + bank][1] += bytes;
+    const uint32_t span_bytes = std::min<uint32_t>(kAluSize, use.count * 16u);
     uint32_t at = uint32_t(g_packet.arena.size());
-    uint8_t* dst = g_packet.arena.Grow(kAluSize);
+    uint8_t* dst = g_packet.arena.Grow(span_bytes);
     for (const auto& run : use.runs) std::memcpy(dst + 16 * run.first, src + 16 * run.first, 16 * run.count);
     return at;
   };
@@ -1301,8 +1302,8 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
       DrawCommand d = src.draws[c.index];
       d.regs = blob(d.regs, kRegShadowSize);
       d.fetch = blob(d.fetch, kFetchSize);
-      d.vs_consts = blob(d.vs_consts, kAluSize);
-      d.ps_consts = blob(d.ps_consts, kAluSize);
+      d.vs_consts = d.vs_consts ? blob(d.vs_consts, std::min<uint32_t>(kAluSize, uint32_t(d.vs_const_count) * 16u)) : 0u;
+      d.ps_consts = d.ps_consts ? blob(d.ps_consts, std::min<uint32_t>(kAluSize, uint32_t(d.ps_const_count) * 16u)) : 0u;
       if (d.inline_size) d.inline_vertices = blob(d.inline_vertices, d.inline_size);
       if (d.inline_index_size) d.inline_indices = blob(d.inline_indices, d.inline_index_size);
       d.snap_vertices = 0;
