@@ -3,7 +3,7 @@
 # disassembler in the SDK; LGPL-2.1+ for the FFmpeg that is linked statically into the runtime).
 # Packs, at the exact commits the binaries were built from: this repo, ReXGlue SDK + every
 # submodule (FFmpeg included), XenosRecomp + submodules, plume. Our changes to the three
-# upstreams are the *.patch files in this repo. Sources come from `git archive`, so only committed
+# upstreams are integrated directly under vendor/ in this repo. Sources come from `git archive`, so only committed
 # files go in: no build output, no game data.
 #
 # usage: make_source_archive.sh OUT.tar.xz TAG SDK_DIR XENOSRECOMP_DIR PLUME_DIR
@@ -41,10 +41,10 @@ Corresponding source for the gtav-recomp $tag binaries.
 
 gtav-recomp/   this project at $tag (GPL-3.0-or-later)
 rexglue-sdk/   ReXGlue SDK $(git -C "$sdk" describe --tags --always) ($(git -C "$sdk" rev-parse --short HEAD)) with every submodule
-               at the commit the release was built from. Apply gtav-recomp/rexglue-sdk-gtav-linux.patch
-               (all platforms) before building: git apply ../gtav-recomp/rexglue-sdk-gtav-linux.patch
-XenosRecomp/   $(git -C "$xr" rev-parse --short HEAD) + submodules; apply gtav-recomp/xenosrecomp-gtav.patch
-plume/         $(git -C "$plume" rev-parse --short HEAD); apply gtav-recomp/plume-gtav.patch
+               at the commit the release was built from. Overlay gtav-recomp/vendor/rexglue-sdk/
+               (and vendor/ffmpeg/ into thirdparty/FFmpeg/, vendor/sdl3/ into thirdparty/sdl3/) before building.
+XenosRecomp/   $(git -C "$xr" rev-parse --short HEAD) + submodules; overlay gtav-recomp/vendor/XenosRecomp/
+plume/         $(git -C "$plume" rev-parse --short HEAD); overlay gtav-recomp/vendor/plume/
 
 FFmpeg (rexglue-sdk/thirdparty/FFmpeg, LGPL-2.1-or-later; FFmpeg's GPL parts are not enabled
 by the SDK's build) is linked statically into rexruntimerd.dll (Linux: librexruntime.so, macOS:
@@ -72,7 +72,7 @@ RELEASE=1 build_apk.sh, all in gtav-recomp/tools/android (docs/ANDROID_STATUS.md
 The APK's clang, lld and dxc are built from the unmodified sources of LLVM 19.1.5 and
 DirectXShaderCompiler 416fab6b by tools/android/build_llvm.sh and build_dxc.sh, XenosRecomp from
 the tree in this archive by build_xr.sh; SDL comes from rexglue-sdk/thirdparty with
-gtav-recomp/sdl3-gtav.patch.
+gtav-recomp/vendor/sdl3/.
 
 No game data is in this archive or in the release.
 EOF

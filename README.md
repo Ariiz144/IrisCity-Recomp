@@ -121,9 +121,9 @@ start it from Steam (desktop or Game Mode) and pick the *Gamepad* controller lay
 
 ## Building from source
 
-The release is built from this repository plus three upstream trees with our patches:
-`rexglue-sdk-gtav-linux.patch` (ReXGlue SDK v0.10.0), `xenosrecomp-tgl.patch` (XenosRecomp), and
-`plume-gtav.patch` (plume).
+The release is built from this repository plus the upstream trees with our overrides integrated
+directly under `vendor/` (`vendor/plume/`, `vendor/XenosRecomp/`, `vendor/rexglue-sdk/`,
+`vendor/ffmpeg/`, `vendor/sdl3/`).
 
 - Release process, clean-room rules and taint scanning: [`docs/RELEASE_CLEANROOM.md`](docs/RELEASE_CLEANROOM.md)
 - Release script: `tools/release/build_release_linux.sh` and `tools/release/make_release_linux.py`

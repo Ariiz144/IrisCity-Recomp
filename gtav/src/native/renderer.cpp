@@ -96,16 +96,6 @@ REXCVAR_DEFINE_BOOL(gtav_native_load_clears, GTAV_LOAD_CLEARS_DEFAULT, "GTAV",
                     "GPUs skip loading the old contents)");
 REXCVAR_DEFINE_STRING(gtav_native_ab, "", "GTAV",
                       "Native renderer benchmark: name=a|b flips cvar name between a and b every 60 frames, logs averages");
-REXCVAR_DEFINE_BOOL(gtav_native_flicker_catch, false, "GTAV",
-                    "Native renderer: detect one-frame glitches (a frame unlike both neighbours), save them to "
-                    "logs/flicker and log them");
-REXCVAR_DEFINE_INT32(gtav_native_flicker_min_blocks, 6, "GTAV",
-                     "Native renderer: --gtav_native_flicker_catch saves (up to 40) only glitches covering at "
-                     "least this many 32-px blocks; smaller ones (often thin poles while driving) are only logged");
-REXCVAR_DEFINE_INT32(gtav_native_flicker_diff, 40, "GTAV",
-                     "Native renderer: --gtav_native_flicker_catch luma delta threshold against both neighbours");
-REXCVAR_DEFINE_BOOL(gtav_native_replay, false, "GTAV",
-                    "Native renderer: keep the last 90 presented frames; F8 writes them to logs/replay");
 REXCVAR_DEFINE_BOOL(gtav_native_fps, false, "GTAV", "Native renderer: on-screen frames-per-second counter");
 REXCVAR_DEFINE_BOOL(gtav_fullscreen, false, "GTAV",
                     "Native renderer: borderless fullscreen window (F11 or Alt+Enter toggles; saved by the Esc menu)");
@@ -118,9 +108,9 @@ REXCVAR_DEFINE_STRING(gtav_native_spirv_dir, "", "GTAV",
 
 namespace plume {
 std::unique_ptr<RenderInterface> CreateVulkanInterface();  // SDL3 build: window comes later
-void SetVulkanPipelineCacheData(std::vector<uint8_t> data);  // plume-gtav.patch
+void SetVulkanPipelineCacheData(std::vector<uint8_t> data);  // vendor/plume
 std::vector<uint8_t> GetVulkanPipelineCacheData(RenderDevice* device);
-extern std::atomic<uint32_t> g_statRenderPasses, g_statBarriers;  // plume-gtav.patch
+extern std::atomic<uint32_t> g_statRenderPasses, g_statBarriers;  // vendor/plume
 extern bool g_exactBarrierStages;
 extern bool g_clearLoadOps;
 extern bool g_enableVulkan13;
@@ -525,7 +515,7 @@ class Renderer {
       SetTimer(hwnd, 1, 500, nullptr);  // hide the SDK window again if it reappears ("on")
       SetTimer(hwnd, 2, 50, nullptr);   // F9/F10 while either game window has focus
       MSG msg;
-      bool f8_down = false, f9_down = false, f10_down = false, f11_down = false;
+      bool f9_down = false, f10_down = false, f11_down = false;
       while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_TIMER && msg.hwnd == hwnd) {
           if (msg.wParam == 1) {
@@ -535,16 +525,12 @@ class Renderer {
             GetWindowThreadProcessId(GetForegroundWindow(), &pid);
             bool ours = pid == GetCurrentProcessId();
             bool f9 = ours && (GetAsyncKeyState(VK_F9) & 0x8000), f10 = ours && (GetAsyncKeyState(VK_F10) & 0x8000);
-            bool f11 = ours && (GetAsyncKeyState(VK_F11) & 0x8000), f8 = ours && (GetAsyncKeyState(VK_F8) & 0x8000);
-            if (f8 && !f8_down) key_replay_ = true;
+            bool f11 = ours && (GetAsyncKeyState(VK_F11) & 0x8000);
             if (f9 && !f9_down) key_dump_ = true;
             if (f10 && !f10_down) key_shot_ = true;
             if (!hidden) UpdateWinMouseLock(hwnd);
-            if (f11 && !f11_down) {
-              if (GetAsyncKeyState(VK_CONTROL) & 0x8000) CycleDiagMode();
-              else menu::ToggleFullscreen();
-            }
-            f8_down = f8, f9_down = f9, f10_down = f10, f11_down = f11;
+            if (f11 && !f11_down) menu::ToggleFullscreen();
+            f9_down = f9, f10_down = f10, f11_down = f11;
           }
           continue;
         }
@@ -921,15 +907,11 @@ class Renderer {
                 const bool forwarded_copy = false;  // one window on the phones: nothing is forwarded
 #endif
                 if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && !forwarded_copy) {
-                  if (e->key.scancode == SDL_SCANCODE_F8) key_replay_ = true;
                   if (e->key.scancode == SDL_SCANCODE_F9 || e->key.scancode == SDL_SCANCODE_N) key_dump_ = true;
                   // M as well: no fn key needed on Mac laptops, and no pad button uses it (mnk_mode).
                   if (e->key.scancode == SDL_SCANCODE_F10 || e->key.scancode == SDL_SCANCODE_M) key_shot_ = true;
-                  // F11 / Alt+Enter: fullscreen. Ctrl+F11: the diagnostic view modes.
-                  if (e->key.scancode == SDL_SCANCODE_F11) {
-                    if (e->key.mod & SDL_KMOD_CTRL) CycleDiagMode();
-                    else menu::ToggleFullscreen();
-                  }
+                  // F11 / Alt+Enter: fullscreen.
+                  if (e->key.scancode == SDL_SCANCODE_F11) menu::ToggleFullscreen();
                   if ((e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) &&
                       (e->key.mod & SDL_KMOD_ALT))
                     menu::ToggleFullscreen();
@@ -1208,168 +1190,6 @@ class Renderer {
       }
     }
     if (backend_ok_) backend_.FrameComplete(slot);
-    FlickerAnalyze(slot);
-  }
-
-  // --gtav_native_flicker_catch: every presented frame is copied to a per-slot readback buffer;
-  // once its fence passed, a 160x90 luminance grid is compared with the frames before and after.
-  // Frame n-1 is a one-frame glitch where it differs strongly from both neighbours while n-2 and n
-  // agree (a triangle or plane that exists for one frame; camera motion does not revert). Frames
-  // n-2, n-1 and n go to logs/flicker as PPM.
-  void FlickerCapture(uint32_t slot, uint64_t index, uint32_t front_descriptor, uint32_t w, uint32_t h) {
-    if (!flick_tex_) {
-      flick_tex_ = device_->createTexture(
-          plume::RenderTextureDesc::ColorTarget(kShotW, kShotH, plume::RenderFormat::R8G8B8A8_UNORM));
-      const plume::RenderTexture* color = flick_tex_.get();
-      plume::RenderFramebufferDesc fb;
-      fb.colorAttachments = &color;
-      fb.colorAttachmentsCount = 1;
-      flick_fb_ = device_->createFramebuffer(fb);
-      for (auto& rb : flick_rb_)
-        rb = device_->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(kShotW) * kShotH * 4));
-    }
-    list_->barriers(plume::RenderBarrierStage::GRAPHICS,
-                    plume::RenderTextureBarrier(flick_tex_.get(), plume::RenderTextureLayout::COLOR_WRITE));
-    list_->setFramebuffer(flick_fb_.get());
-    list_->setViewports(plume::RenderViewport(0, 0, float(kShotW), float(kShotH)));
-    list_->setScissors(plume::RenderRect(0, 0, int32_t(kShotW), int32_t(kShotH)));
-    backend_.Blit(list_, front_descriptor, plume::RenderFormat::R8G8B8A8_UNORM);
-    list_->barriers(plume::RenderBarrierStage::COPY,
-                    plume::RenderTextureBarrier(flick_tex_.get(), plume::RenderTextureLayout::COPY_SOURCE));
-    list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(
-                                 flick_rb_[slot].get(), plume::RenderFormat::R8G8B8A8_UNORM, kShotW, kShotH, 1, kShotW),
-                             plume::RenderTextureCopyLocation::Subresource(flick_tex_.get()));
-    list_->barriers(plume::RenderBarrierStage::GRAPHICS,
-                    plume::RenderTextureBarrier(swap_target_, plume::RenderTextureLayout::COLOR_WRITE));
-    list_->setFramebuffer(framebuffers_[swap_image_].get());
-    list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
-    list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
-    flick_index_[slot] = index;
-    flick_pending_[slot] = true;
-  }
-
-  void FlickerAnalyze(uint32_t slot) {
-    if (!flick_pending_[slot]) return;
-    flick_pending_[slot] = false;
-    constexpr uint32_t kGw = 160, kGh = 90, kStep = kShotW / kGw;
-    const uint8_t* px = static_cast<const uint8_t*>(flick_rb_[slot]->map());
-    std::vector<uint8_t> grid(kGw * kGh), rgb(size_t(kShotW) * kShotH * 3);
-    for (uint32_t y = 0; y < kGh; y++)
-      for (uint32_t x = 0; x < kGw; x++) {
-        const uint8_t* p = px + 4 * ((y * kStep + kStep / 2) * kShotW + x * kStep + kStep / 2);
-        grid[y * kGw + x] = uint8_t((p[0] * 3 + p[1] * 6 + p[2]) / 10);
-      }
-    for (uint32_t i = 0; i < kShotW * kShotH; i++) std::memcpy(&rgb[3 * i], px + 4 * i, 3);
-    flick_rb_[slot]->unmap();
-    uint64_t index = flick_index_[slot];
-    // History of the last two frames (grid + image), consecutive guest frames only.
-    if (REXCVAR_GET(gtav_native_flicker_catch) && flick_hist_n_ == 2 && index == flick_hist_index_[1] + 1 && flick_hist_index_[1] == flick_hist_index_[0] + 1) {
-      const auto &g0 = flick_hist_grid_[0], &g1 = flick_hist_grid_[1];
-      // Odd points: frame n-1 differs strongly from both neighbours, which agree. GTA's dither
-      // and fades scatter single odd points every frame; a glitch fills whole 4x4-point (32 px)
-      // blocks. At least 6 blocks at least half odd.
-      constexpr uint32_t kBw = kGw / 4, kBh = (kGh + 3) / 4;
-      uint32_t block_odd[kBw * kBh] = {};
-      const int diff_thr = std::max(1, REXCVAR_GET(gtav_native_flicker_diff));
-      for (uint32_t y = 0; y < kGh; y++)
-        for (uint32_t x = 0; x < kGw; x++) {
-          uint32_t i = y * kGw + x;
-          int a = g0[i], b = g1[i], c = grid[i];
-          if (std::abs(b - a) > diff_thr && std::abs(b - c) > diff_thr && std::abs(a - c) < 16)
-            block_odd[(y / 4) * kBw + x / 4]++;
-        }
-      uint32_t odd = 0, x0 = kGw, y0 = kGh, x1 = 0, y1 = 0;
-      for (uint32_t by = 0; by < kBh; by++)
-        for (uint32_t bx = 0; bx < kBw; bx++)
-          if (block_odd[by * kBw + bx] >= 8) {
-            odd++;
-            x0 = std::min(x0, bx * 4), y0 = std::min(y0, by * 4), x1 = std::max(x1, bx * 4 + 3), y1 = std::max(y1, by * 4 + 3);
-          }
-      if (odd >= 6) {
-        flick_count_++;
-        static const uint64_t flick_after = [] {
-          const char* e = std::getenv("GTAV_FLICKER_AFTER");
-          return e ? std::strtoull(e, nullptr, 10) : 0ull;
-        }();
-        const bool save = flick_hist_index_[1] >= flick_after &&
-                          odd >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_flicker_min_blocks))) && flick_saved_ < 40;
-        if (save) flick_saved_++;
-        REXLOG_INFO("[native] flicker #{}: guest frame {} differs from both neighbours in {} of {} 32-px "
-                    "blocks (box {},{}-{},{} of 160x90){}",
-                    flick_count_, flick_hist_index_[1], odd, kBw * kBh, x0, y0, x1, y1,
-                    save ? "; frames saved to logs/flicker" : "");
-        if (save) {
-          std::error_code ec;
-          std::string dir = LogPath("flicker");
-          std::filesystem::create_directories(dir, ec);
-          auto write = [&](const std::vector<uint8_t>& img, uint64_t at, const char* tag) {
-            if (FILE* f = std::fopen(fmt::format("{}/flicker_{:06}_{}.ppm", dir, at, tag).c_str(), "wb")) {
-              std::fprintf(f, "P6\n%u %u\n255\n", kShotW, kShotH);
-              std::fwrite(img.data(), 1, img.size(), f);
-              std::fclose(f);
-            }
-          };
-          write(flick_hist_rgb_[0], flick_hist_index_[0], "a_before");
-          write(flick_hist_rgb_[1], flick_hist_index_[1], "b_glitch");
-          write(rgb, index, "c_after");
-          auto notes = [&](const std::vector<Backend::DrawNote>& list, uint64_t at, const char* tag) {
-            std::ofstream out(fmt::format("{}/flicker_{:06}_{}.txt", dir, at, tag));
-            uint32_t k = 0;
-            for (const auto& n : list)
-              out << fmt::format("{:4} vs {:016X} ps {:016X} rt {:08X} ds {:08X} vb {:08X}+{:X}/{} ib {:08X} "
-                                 "start {} count {} prim {} bv {} tex {:08X} {:08X} {:08X} {:08X}{}{}{}{}\n",
-                                 k++, n.vs, n.ps, n.rt0, n.depth, n.vb, n.vb_size, n.stride, n.ib, n.start, n.count,
-                                 n.prim, n.base_vertex, n.tex[0], n.tex[1], n.tex[2], n.tex[3],
-                                 n.copied ? " COPY" : "", n.rewritten ? " REWRITTEN" : "", n.skipped ? " SKIPPED" : "",
-                                 n.uploads ? fmt::format(" UPLOADS {}", n.uploads) : "")
-                  << fmt::format("     vsc {:.6g}\n", fmt::join(n.vsc, " "));
-          };
-          notes(flick_hist_notes_[0], flick_hist_index_[0], "a_before");
-          notes(flick_hist_notes_[1], flick_hist_index_[1], "b_glitch");
-          notes(flick_notes_[slot], index, "c_after");
-        }
-      }
-    }
-    if (REXCVAR_GET(gtav_native_replay)) {
-      if (replay_.size() >= kReplayFrames) replay_.pop_front();
-      replay_.push_back({index, rgb, flick_stats_[slot]});
-    }
-    if (flick_hist_n_ < 2) flick_hist_n_++;
-    else {
-      std::swap(flick_hist_grid_[0], flick_hist_grid_[1]);
-      std::swap(flick_hist_rgb_[0], flick_hist_rgb_[1]);
-      std::swap(flick_hist_notes_[0], flick_hist_notes_[1]);
-      flick_hist_index_[0] = flick_hist_index_[1];
-    }
-    flick_hist_grid_[flick_hist_n_ - 1] = std::move(grid);
-    flick_hist_rgb_[flick_hist_n_ - 1] = std::move(rgb);
-    flick_hist_index_[flick_hist_n_ - 1] = index;
-    flick_hist_notes_[flick_hist_n_ - 1] = std::move(flick_notes_[slot]);
-  }
-
-  // F8 (--gtav_native_replay): the last kReplayFrames presented frames, written on a worker
-  // thread to logs/replay/<frame>/ as PPM with each frame's counters in frames.txt.
-  void WriteReplay(uint64_t now) {
-    if (!REXCVAR_GET(gtav_native_replay)) {
-      REXLOG_INFO("[native] F8: replay is off (--gtav_native_replay=true)");
-      return;
-    }
-    std::string dir = fmt::format("{}/{:06}", LogPath("replay"), now);
-    REXLOG_INFO("[native] F8: writing the last {} frames to {}", replay_.size(), dir);
-    std::thread([frames = std::move(replay_), dir] {
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      std::ofstream list(dir + "/frames.txt");
-      for (const auto& r : frames) {
-        list << fmt::format("frame_{:06}.ppm: {}\n", r.index, r.stats);
-        if (FILE* f = std::fopen(fmt::format("{}/frame_{:06}.ppm", dir, r.index).c_str(), "wb")) {
-          std::fprintf(f, "P6\n%u %u\n255\n", kShotW, kShotH);
-          std::fwrite(r.rgb.data(), 1, r.rgb.size(), f);
-          std::fclose(f);
-        }
-      }
-    }).detach();
-    replay_.clear();
   }
 
   // Queue submissions and presents on a thread of their own: MoltenVK encodes the whole Metal
@@ -1544,7 +1364,7 @@ class Renderer {
     static const bool control_poller = [] {
       std::thread([] {
         const std::filesystem::path paths[] = {LogPath("dump_request"), LogPath("menu_toggle"),
-                                               LogPath("menu_set"), LogPath("diag_mode")};
+                                               LogPath("menu_set")};
         for (;;) {
           std::error_code ec;
           for (const auto& p : paths)
@@ -1577,16 +1397,6 @@ class Renderer {
         in.close();
         std::filesystem::remove(set, ec);
         if (auto eq = line.find('='); eq != std::string::npos) menu::TestSet(line.substr(0, eq), line.substr(eq + 1));
-      }
-      // logs/diag_mode (a mode number): sets the F11 tree diagnostic, then is removed.
-      auto diag = std::filesystem::path(LogPath("diag_mode"));
-      if (std::filesystem::exists(diag, ec)) {
-        std::ifstream in(diag);
-        uint32_t mode = 0;
-        in >> mode;
-        in.close();
-        std::filesystem::remove(diag, ec);
-        SetDiagMode(mode);
       }
     }
     if (backend_ok_ && key_dump_.exchange(false)) {
@@ -1653,9 +1463,8 @@ class Renderer {
     if (const int32_t pad = REXCVAR_GET(gtav_native_record_pad_ms); pad > 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(pad));
     // --gtav_native_early_fence: nothing below reads the frame's guest memory, except a dump
-    // (WriteDump decodes guest textures), the flicker inspector and a replay capture.
-    if (REXCVAR_GET(gtav_native_early_fence) && !(backend_ok_ && backend_.Dumping()) &&
-        !REXCVAR_GET(gtav_native_flicker_catch) && !REXCVAR_GET(gtav_native_replay) && !key_replay_.load()) {
+    // (WriteDump decodes guest textures).
+    if (REXCVAR_GET(gtav_native_early_fence) && !(backend_ok_ && backend_.Dumping())) {
       FenceCopiesRecorded(frame.index);
       fence_released_ = frame.index + 1;
     }
@@ -1758,17 +1567,6 @@ class Renderer {
       list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
       list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     }
-    if (front && (REXCVAR_GET(gtav_native_flicker_catch) || REXCVAR_GET(gtav_native_replay))) {
-      if (backend_ok_) {
-        auto st = backend_.LastStats();
-        flick_stats_[slot] = fmt::format("{} draws, {} skipped, {} read after a rewrite, {} new pipelines, "
-                                         "{} texture uploads",
-                                         st.draws, st.skipped, st.rewritten, st.pipelines_created, st.textures);
-      }
-      if (backend_ok_ && REXCVAR_GET(gtav_native_flicker_catch)) flick_notes_[slot] = backend_.LastNotes();
-      FlickerCapture(slot, frame.index, front_descriptor, w, h);
-    }
-    if (key_replay_.exchange(false)) WriteReplay(frame.index);
     if (front) {
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are wider than 16:9: keep the game's aspect ratio with black bars.
@@ -2209,7 +2007,6 @@ class Renderer {
   // Phones: the window's safe area in pixels (left, top), from SDL_EVENT_WINDOW_SAFE_AREA_CHANGED.
   // In landscape the iPhone's Dynamic Island and rounded corners cover the top-left (#41).
   static inline std::atomic<int> safe_left_px_{0}, safe_top_px_{0};
-  static inline std::atomic<bool> key_replay_{false};                   // F8
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
   uint64_t native_dump_at_ = 0;  // guest frame to dump (F9; delayed in shadow mode)
@@ -2333,24 +2130,6 @@ class Renderer {
 
   Backend backend_;
   static constexpr uint32_t kShotW = 1280, kShotH = 720;
-  // Flicker catcher (--gtav_native_flicker_catch).
-  std::unique_ptr<plume::RenderTexture> flick_tex_;
-  std::unique_ptr<plume::RenderFramebuffer> flick_fb_;
-  std::unique_ptr<plume::RenderBuffer> flick_rb_[Backend::kFramesInFlight];
-  uint64_t flick_index_[Backend::kFramesInFlight] = {};
-  bool flick_pending_[Backend::kFramesInFlight] = {};
-  std::vector<uint8_t> flick_hist_grid_[2], flick_hist_rgb_[2];
-  uint64_t flick_hist_index_[2] = {};
-  uint32_t flick_hist_n_ = 0, flick_count_ = 0, flick_saved_ = 0;
-  std::string flick_stats_[Backend::kFramesInFlight];
-  std::vector<Backend::DrawNote> flick_notes_[Backend::kFramesInFlight], flick_hist_notes_[2];
-  struct ReplayFrame {
-    uint64_t index;
-    std::vector<uint8_t> rgb;
-    std::string stats;
-  };
-  static constexpr size_t kReplayFrames = 90;
-  std::deque<ReplayFrame> replay_;
   plume::RenderTexture* swap_target_ = nullptr;
   uint32_t swap_image_ = 0;
   std::unique_ptr<plume::RenderBuffer> readback_;
