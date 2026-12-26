@@ -237,6 +237,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_share, true, "GTAV",
 REXCVAR_DEFINE_STRING(gtav_native_skip_vs, "", "GTAV", "Diagnostic: drop draws with these vertex shader hashes");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
                     "Native renderer: separate render targets per frame in flight (frames overlap on the GPU)");
+REXCVAR_DEFINE_BOOL(gtav_native_writebacks, true, "GTAV",
+                    "Write small resolves back to guest physical memory (disable for A/B testing)");
 REXCVAR_DEFINE_BOOL(gtav_native_map_r8_writeback, true, "GTAV",
                     "Write tiled 128x128 R8 resolves back to guest memory");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -7169,7 +7171,13 @@ struct Backend::Impl {
                         (r.fetch_words[1] & 0xFF) == 2;
     if (map_r8) {
       g = {4, 0, 128, 0, false, 128 * 128};
-    } else if (!GuestLayoutOf(r, &g)) {
+    } else if (r.width == 1 && r.height == 1) {
+      // Only 1x1 scalar resolves (ocean offset, exposure luminance) and the 128x128 tiled R8 map
+      // exploration texture need CPU writeback. Writing back arbitrary larger transient resolves
+      // 2 frames late overwrote recycled physical memory (0xD0000000 Scaleform heap) when opening
+      // the pause menu, causing random crashes across Scaleform/GFxResourceLib/MemoryHeap.
+      if (!GuestLayoutOf(r, &g)) return;
+    } else {
       return;
     }
     if (!writeback_buffer) {
@@ -7859,7 +7867,7 @@ struct Backend::Impl {
       }
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
-    if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
+    if (writeback_resolves && !depth_resolve && REXCVAR_GET(gtav_native_writebacks)) QueueWriteback(list, dst, base);
     if (dumping) {
       dump_log += fmt::format("resolve #{} target {} flags={:X} src={} -> {:08X} L{} F{} {}x{} rect={}:{},{}-{},{} point={}:{},{} "
                               "copy {},{}-{},{} at {},{} src {}x{}\n",
