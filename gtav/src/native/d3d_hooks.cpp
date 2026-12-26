@@ -4,10 +4,13 @@
 #include "capture.h"
 #include "d3d_map.h"
 #include "renderer.h"
+#include "resource_table.h"
 #include "stats.h"
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
+#include <rex/kernel.h>
+#include <rex/system.h>
 
 #include <chrono>
 #include <cstring>
@@ -210,4 +213,128 @@ REX_HOOK_RAW(sub_838146B8) {
   auto begin = std::chrono::steady_clock::now();
   __imp__sub_838146B8(ctx, base);
   StatsSwap(begin, std::chrono::steady_clock::now(), device);
+}
+
+// --- Phase A2: Explicit RAGE streaming + XDK D3D9 resource lifecycle hooks ---
+
+static inline uint32_t ReadBe32(const uint8_t* base, uint32_t addr) {
+  uint32_t v = 0;
+  std::memcpy(&v, base + addr, 4);
+  return __builtin_bswap32(v);
+}
+
+static inline uint32_t ToPhys(uint32_t va) {
+  if (!va) return 0;
+  uint32_t pa = REX_KERNEL_MEMORY()->GetPhysicalAddress(va);
+  return pa != UINT32_MAX ? pa : (va & 0x1FFFFFFFu);
+}
+
+// grcVertexBufferXenon ctor (this+28 -> D3DVertexBuffer*, vb+24 & ~3 -> backing)
+REX_EXTERN(__imp__sub_832C7F40);
+REX_HOOK_RAW(sub_832C7F40) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_832C7F40(ctx, base);
+  const uint32_t vb = self ? ReadBe32(base, self + 28) : 0;
+  if (vb) OnRegisterResource(ResourceKind::kVertexBuffer, vb, ToPhys(ReadBe32(base, vb + 24) & ~3u), false);
+}
+
+// grcVertexBufferXenon(datResource&) (.rpf streaming Place)
+REX_EXTERN(__imp__sub_832C7EA8);
+REX_HOOK_RAW(sub_832C7EA8) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_832C7EA8(ctx, base);
+  const uint32_t vb = self ? ReadBe32(base, self + 28) : 0;
+  if (vb) OnRegisterResource(ResourceKind::kVertexBuffer, vb, ToPhys(ReadBe32(base, vb + 24) & ~3u), true);
+}
+
+// ~grcVertexBufferXenon()
+REX_EXTERN(__imp__sub_832C0928);
+REX_HOOK_RAW(sub_832C0928) {
+  const uint32_t self = ctx.r3.u32;
+  const uint32_t vb = self ? ReadBe32(base, self + 28) : 0;
+  if (vb) OnUnregisterResource(vb);
+  __imp__sub_832C0928(ctx, base);
+}
+
+// grcIndexBufferXenon ctor (this+12 -> D3DIndexBuffer*, ib+24 -> backing)
+REX_EXTERN(__imp__sub_832ECE98);
+REX_HOOK_RAW(sub_832ECE98) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_832ECE98(ctx, base);
+  const uint32_t ib = self ? ReadBe32(base, self + 12) : 0;
+  if (ib) OnRegisterResource(ResourceKind::kIndexBuffer, ib, ToPhys(ReadBe32(base, ib + 24)), false);
+}
+
+// grcIndexBufferXenon(datResource&) (.rpf streaming Place)
+REX_EXTERN(__imp__sub_832ECF60);
+REX_HOOK_RAW(sub_832ECF60) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_832ECF60(ctx, base);
+  const uint32_t ib = self ? ReadBe32(base, self + 12) : 0;
+  if (ib) OnRegisterResource(ResourceKind::kIndexBuffer, ib, ToPhys(ReadBe32(base, ib + 24)), true);
+}
+
+// ~grcIndexBufferXenon(int)
+REX_EXTERN(__imp__sub_832ED020);
+REX_HOOK_RAW(sub_832ED020) {
+  const uint32_t self = ctx.r3.u32;
+  const uint32_t ib = self ? ReadBe32(base, self + 12) : 0;
+  if (ib) OnUnregisterResource(ib);
+  __imp__sub_832ED020(ctx, base);
+}
+
+// grcTextureXenon(datResource&) (.rpf streaming Place; this+52 -> D3DBaseTexture*, +32 & ~0xFFF -> base)
+REX_EXTERN(__imp__sub_832EBBC8);
+REX_HOOK_RAW(sub_832EBBC8) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_832EBBC8(ctx, base);
+  const uint32_t tex = self ? ReadBe32(base, self + 52) : 0;
+  if (tex) OnRegisterResource(ResourceKind::kTexture, tex, ToPhys(ReadBe32(base, tex + 32) & ~0xFFFu), true);
+}
+
+// ~grcTextureXenon(int)
+REX_EXTERN(__imp__sub_832EB548);
+REX_HOOK_RAW(sub_832EB548) {
+  const uint32_t self = ctx.r3.u32;
+  const uint32_t tex = self ? ReadBe32(base, self + 52) : 0;
+  if (tex) OnUnregisterResource(tex);
+  __imp__sub_832EB548(ctx, base);
+}
+
+// D3DDevice_CreateTexture(...) -> D3DBaseTexture*
+REX_EXTERN(__imp__sub_8380A598);
+REX_HOOK_RAW(sub_8380A598) {
+  __imp__sub_8380A598(ctx, base);
+  const uint32_t tex = ctx.r3.u32;
+  if (tex) OnRegisterResource(ResourceKind::kTexture, tex, ToPhys(ReadBe32(base, tex + 32) & ~0xFFFu), false);
+}
+
+// D3DDevice_CreateSurface(...) -> D3DSurface*
+REX_EXTERN(__imp__sub_8380A6B8);
+REX_HOOK_RAW(sub_8380A6B8) {
+  __imp__sub_8380A6B8(ctx, base);
+  const uint32_t surf = ctx.r3.u32;
+  if (surf) OnRegisterResource(ResourceKind::kSurface, surf, 0, false);
+}
+
+// D3DResource_Release(res) -> new refcount
+REX_EXTERN(__imp__sub_8380FA70);
+REX_HOOK_RAW(sub_8380FA70) {
+  const uint32_t res = ctx.r3.u32;
+  __imp__sub_8380FA70(ctx, base);
+  if (res && ctx.r3.u32 == 0) OnReleaseResource(res, 0);
+}
+
+// D3DDevice_SetRenderTarget(dev, index, surface)
+REX_EXTERN(__imp__sub_83807660);
+REX_HOOK_RAW(sub_83807660) {
+  OnSetRenderTarget(ctx.r4.u32, ctx.r5.u32);
+  __imp__sub_83807660(ctx, base);
+}
+
+// D3DDevice_SetDepthStencilSurface(dev, surface)
+REX_EXTERN(__imp__sub_838079F0);
+REX_HOOK_RAW(sub_838079F0) {
+  OnSetDepthStencilSurface(ctx.r4.u32);
+  __imp__sub_838079F0(ctx, base);
 }

@@ -1191,7 +1191,7 @@ index 11b83be..279389d 100644
  #include <rex/dbg.h>
  #include <rex/logging.h>
  #include <rex/memory/ring_buffer.h>
-@@ -36,10 +44,149 @@ extern "C" {
+@@ -36,10 +44,158 @@ extern "C" {
  // Credits for most of this code goes to:
  // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
  
@@ -1204,7 +1204,13 @@ index 11b83be..279389d 100644
 +REXCVAR_DEFINE_BOOL(xma_flush_streams, false, "Audio",
 +                    "Experiment: a new XMA stream flushes the decoder instead of reopening it (rebuilding its "
 +                    "tables); more audio bursts in tests");
-+REXCVAR_DEFINE_INT32(xma_fresh_contexts, 3, "Audio",
++#if defined(__linux__) && !defined(__ANDROID__)
++// Keep enough pre-opened contexts to absorb bursts without hoarding hundreds of MB of FFmpeg tables.
++#define REX_XMA_FRESH_DEFAULT 16
++#else
++#define REX_XMA_FRESH_DEFAULT 3
++#endif
++REXCVAR_DEFINE_INT32(xma_fresh_contexts, REX_XMA_FRESH_DEFAULT, "Audio",
 +                     "Decoder contexts per format kept opened ahead on a background thread: a new XMA stream "
 +                     "takes one instead of reopening its own (same fresh state, without rebuilding the codec "
 +                     "tables on the audio thread); 0 = reopen in place");
@@ -1293,14 +1299,17 @@ index 11b83be..279389d 100644
 +    std::unique_lock lock(mutex_);
 +    for (;;) {
 +      cv_.wait(lock, [&] { return !to_free_.empty() || Missing() != nullptr; });
-+      while (!to_free_.empty()) {
++      // Free retired contexts whenever the queue grows past a small cap (never let while(Missing())
++      // starve frees and pile up gigabytes of AVCodecContext tables), then refill one format slot
++      // per iteration so new retirements are always interleaved with refills.
++      while (!to_free_.empty() && (to_free_.size() > 16 || Missing() == nullptr)) {
 +        AVCodecContext* context = to_free_.back();
 +        to_free_.pop_back();
 +        lock.unlock();
 +        avcodec_free_context(&context);
 +        lock.lock();
 +      }
-+      while (auto* key = Missing()) {
++      if (auto* key = Missing()) {
 +        const auto format = *key;
 +        const AVCodec* codec = codec_;
 +        lock.unlock();

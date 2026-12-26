@@ -230,7 +230,8 @@ struct FramePacket {
     resolves.clear();
     queries.clear();
     arena.clear();
-    fence_arena.clear();
+    if (fence_arena.capacity() > (size_t(16) << 20)) fence_arena = ByteArena{nullptr};
+    else fence_arena.clear();
     front_buffer = 0;
   }
   const uint8_t* At(uint32_t offset) const {
