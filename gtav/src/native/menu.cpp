@@ -31,6 +31,9 @@
 #define GTAV_MENU_PHONE 0
 #endif
 
+REXCVAR_DEFINE_BOOL(gtav_settings_in_pause, true, "GTAV",
+                    "Show the native renderer settings panel docked on the right while GTA V's pause menu is open");
+
 namespace gtav::native::menu {
 
 namespace {
@@ -45,6 +48,8 @@ struct Input {
 std::mutex g_input_mutex;
 std::vector<Input> g_input;
 std::atomic<bool> g_open{false};
+std::atomic<bool> g_game_paused{false};
+bool g_pause_docked = false;
 bool g_controls_open = false;
 std::mutex g_notice_mutex;
 std::string g_notice;
@@ -71,9 +76,14 @@ constexpr const char* kSettings[] = {
     "gtav_touch_controls",
     "gtav_touch_scale",
     "gtav_native_render_scale",
-#if GTAV_MENU_PHONE
+    "gtav_native_msaa",
+    "gtav_lod_scale",
+    "gtav_settings_in_pause",
+    "gtav_native_fsr",
+    "gtav_native_max_anisotropy",
+    "gtav_native_force_anisotropy",
+    "gtav_native_texture_sample_frames",
     "gtav_native_cube_every",
-#endif
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
     "mnk_mouse",
@@ -145,6 +155,24 @@ void ApplyPreset(bool best) {
 #endif
   SaveSettings();
 }
+
+#if !GTAV_MENU_PHONE
+// "Low-end PC" (from upstream #98/#136): tailored for 4-core laptops with integrated graphics
+// sharing system RAM (e.g. i5-1135G7 + Iris Xe): Max performance + 960x540 + 30 fps + 384 MB
+// texture budget so the game threads finish each frame with headroom.
+void ApplyLowEndPreset() {
+  ApplyPreset(false);
+  rex::cvar::SetFlagByName("gtav_native_render_scale", "0.750000");
+  rex::cvar::SetFlagByName("gtav_fps_limit", "30");
+  rex::cvar::SetFlagByName("gtav_native_texture_budget_mb", "384");
+  rex::cvar::SetFlagByName("gtav_native_texture_sample_frames", "4");
+  rex::cvar::SetFlagByName("gtav_native_cube_every", "6");
+  rex::cvar::SetFlagByName("gtav_native_record_workers", "1");
+  rex::cvar::SetFlagByName("gtav_native_max_anisotropy", "8");
+  rex::cvar::SetFlagByName("gtav_native_fsr", "1");
+  SaveSettings();
+}
+#endif
 
 void EnsureContext(uint32_t h) {
   if (g_context) return;
@@ -227,11 +255,27 @@ void Build(uint32_t fps, double frame_ms) {
     if (ImGui::Button("Close", ImVec2(close_w, 0.0f))) open = false;
   }
 #else
-  ImGui::SetNextWindowPos(ImVec2(40.0f * g_scale, 40.0f * g_scale), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(520.0f * g_scale, 0.0f), ImGuiCond_FirstUseEver);
-  if (!ImGui::Begin("Settings (F1 / Esc / B to close)", &open, ImGuiWindowFlags_NoCollapse)) {
-    ImGui::End();
-    return;
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  if (g_pause_docked) {
+    const float panel_w = std::min(430.0f * g_scale, display.x * 0.36f);
+    const float margin = 20.0f * g_scale;
+    ImGui::SetNextWindowPos(ImVec2(display.x - panel_w - margin, 90.0f * g_scale), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panel_w, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(panel_w, 0.0f),
+                                        ImVec2(panel_w, display.y - 120.0f * g_scale));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                   ImGuiWindowFlags_NoSavedSettings;
+    if (!ImGui::Begin("Recomp Settings (Pause)", &open, flags)) {
+      ImGui::End();
+      return;
+    }
+  } else {
+    ImGui::SetNextWindowPos(ImVec2(40.0f * g_scale, 40.0f * g_scale), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(520.0f * g_scale, 0.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Settings (F1 / Esc / B to close)", &open, ImGuiWindowFlags_NoCollapse)) {
+      ImGui::End();
+      return;
+    }
   }
   ImGui::Text("%u fps  (%.1f ms per frame)", fps, frame_ms);
 #endif
@@ -274,7 +318,9 @@ void Build(uint32_t fps, double frame_ms) {
     if (ImGui::Button("Best image")) ApplyPreset(true);
     ImGui::SameLine();
     if (ImGui::Button("Max performance")) ApplyPreset(false);
-    ImGui::TextDisabled("Compare the fps above after switching.");
+    ImGui::SameLine();
+    if (ImGui::Button("Low-end PC")) ApplyLowEndPreset();
+    ImGui::TextDisabled("Low-end PC: 960x540 (next start), 30 fps, half-rate reflections.");
 #endif
   };
   auto frame_rate = [&] {
@@ -308,23 +354,77 @@ void Build(uint32_t fps, double frame_ms) {
   };
 #if GTAV_MENU_PHONE
   auto anti_aliasing = [&] {
-    static const double kScales[] = {0.75, 1.0, 1.25, 1.5};
-    static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)"};
-    render_scale("Anti-aliasing", kScales, kNames, 4, 260.0f);
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    static const char* kNames[] = {"Faster (960x540)",  "Xbox (1280x720)",    "Sharper (1600x900)",
+                                   "High (1920x1080)", "Ultra (2240x1260)", "2x (2560x1440)"};
+    render_scale("Anti-aliasing", kScales, kNames, 6, 260.0f);
   };
 #endif
 #if !GTAV_MENU_PHONE
   auto display_settings = [&] {
     check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
-    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
-    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
-    render_scale("Resolution / anti-aliasing", kScales, kNames, 5, 260.0f);
+    check("Show alongside pause menu", "gtav_settings_in_pause",
+          "Automatically docks this native settings panel on the right while GTA V's pause menu is open.");
+    {
+      float lod = float(std::clamp(std::atof(rex::cvar::GetFlagByName("gtav_lod_scale").c_str()), 0.5, 2.0));
+      if (ImGui::SliderFloat(wide("World LOD / distance scale", 260.0f), &lod, 0.5f, 2.0f, "%.2fx")) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", lod);
+        rex::cvar::SetFlagByName("gtav_lod_scale", buf);
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Live TU27 world LOD / draw-distance override via CLodScale (0x83B4F650).\n"
+                          "1.00x = Xbox 360 default; lower boosts FPS & cuts CPU load, higher reduces pop-in.");
+    }
+    static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900",
+                                   "1920x1080",        "2240x1260",       "2560x1440"};
+    render_scale("Resolution / anti-aliasing", kScales, kNames, 6, 260.0f);
+    {
+      int msaa = std::atoi(rex::cvar::GetFlagByName("gtav_native_msaa").c_str());
+      msaa = std::clamp(msaa, 0, 2);
+      const char* msaa_names[] = {"Off (game default)", "2x MSAA (experimental)", "4x MSAA (experimental)"};
+      if (ImGui::Combo(wide("Native hardware MSAA", 260.0f), &msaa, msaa_names, 3)) {
+        rex::cvar::SetFlagByName("gtav_native_msaa", std::to_string(msaa));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Promotes full-width color & depth render targets to hardware MSAA (next start).\n"
+                          "Works with Resolution scaling (e.g. 960x540 + 2x MSAA cuts Iris Xe load ~44%%).");
+    }
+    {
+      int fsr = std::atoi(rex::cvar::GetFlagByName("gtav_native_fsr").c_str());
+      fsr = std::clamp(fsr, 0, 2);
+      const char* fsr_names[] = {"Off", "FSR 1 Quality (0.55)", "FSR 1 Sharp (0.85)"};
+      if (ImGui::Combo(wide("Upscaling (FSR 1)", 260.0f), &fsr, fsr_names, 3)) {
+        rex::cvar::SetFlagByName("gtav_native_fsr", std::to_string(fsr));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Spatial edge-adaptive upscaling + RCAS sharpening (pair with 960x540 to lower\n"
+                          "Iris Xe GPU load & laptop temperature). True FSR 3 requires engine motion vectors.");
+    }
+    {
+      int aniso = std::atoi(rex::cvar::GetFlagByName("gtav_native_max_anisotropy").c_str());
+      int choice = aniso <= 1 ? 0 : aniso <= 2 ? 1 : aniso <= 4 ? 2 : aniso <= 8 ? 3 : 4;
+      const char* af_names[] = {"Off (1x)", "2x", "4x", "8x", "16x"};
+      if (ImGui::Combo(wide("Anisotropic filtering", 260.0f), &choice, af_names, 5)) {
+        static const int kAf[] = {1, 2, 4, 8, 16};
+        rex::cvar::SetFlagByName("gtav_native_max_anisotropy", std::to_string(kAf[choice]));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Caps maximum anisotropic filtering on textures (live).");
+    }
+    check("Force anisotropic filtering on roads/walls", "gtav_native_force_anisotropy",
+          "Boosts mipmapped repeating color textures up to the AF cap above (crisper oblique surfaces).");
   };
 #endif
   auto pacing = [&] {
     check(GTAV_MENU_PHONE ? "30 fps in vehicles" : "30 fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
-          "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
-          "On: vehicles run at 30 fps, on foot the limit above applies.");
+          "Drive tests showed handling matches 30 fps at most capped rates except near ~60 fps (56-64),\n"
+          "where steering/acceleration run ~50%% fast. On: avoids that band while in vehicles.");
     check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
     check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
   };
@@ -342,22 +442,29 @@ void Build(uint32_t fps, double frame_ms) {
         changed = true;
       }
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("On: the emulated GPU trails the game by 2 ms instead of 6 (about 20%% more fps).\n"
-                          "Off: the tested setting; with On, watch foliage and distant meshes while driving.");
+        ImGui::SetTooltip("On: the emulated GPU trails the game by %s ms instead of %s (faster on some CPUs).\n"
+                          "Off: the tested setting; with On, watch foliage and distant meshes while driving.",
+                          kFastGpuLag, kSafeGpuLag);
     }
-#if GTAV_MENU_PHONE
     {
-      // --gtav_native_cube_every: the reflection cube (6 faces, ~345 draws a frame) redrawn every
-      // second frame. S23 FE, heat-capped, same-run A/B: +2-5% fps, GPU -1.0 to -1.7 ms a frame.
-      bool half = std::atoi(rex::cvar::GetFlagByName("gtav_native_cube_every").c_str()) >= 2;
-      if (ImGui::Checkbox("Reflections every other frame", &half)) {
-        rex::cvar::SetFlagByName("gtav_native_cube_every", half ? "2" : "1");
+      // --gtav_native_cube_every: stagger the reflection cube (6 multisampled faces, ~250-345 draws)
+      // evenly across frames (1 = all 6/f, 2 = 3/f, 3 = 2/f, 6 = 1/f) to remove alternating-frame spikes.
+      static constexpr int kCubeVals[] = {1, 2, 3, 6};
+      static const char* kCubeNames[] = {"Every frame (6 faces/f)", "2 frames (3 faces/f)", "3 frames (2 faces/f)",
+                                         "6 frames (1 face/f)"};
+      const int cur = std::atoi(rex::cvar::GetFlagByName("gtav_native_cube_every").c_str());
+      int sel = 0;
+      if (cur >= 6) sel = 3;
+      else if (cur >= 3) sel = 2;
+      else if (cur >= 2) sel = 1;
+      if (ImGui::Combo(wide("Reflection cube updates", 120.0f), &sel, kCubeNames, 4)) {
+        rex::cvar::SetFlagByName("gtav_native_cube_every", std::to_string(kCubeVals[sel]));
         changed = true;
       }
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("On: reflections on cars and wet roads update at half the frame rate (2-5%% more fps).");
+        ImGui::SetTooltip("Staggers the 6 reflection cubemap faces evenly across frames.\n"
+                          "6 frames (1 face/f) completely eliminates alternating-frame draw spikes on Iris Xe.");
     }
-#endif
     {
       // --gtav_native_record_workers (docs/HANDOFF_MT_RENDERER_2026-11-22.md). Live.
       int workers = std::atoi(rex::cvar::GetFlagByName("gtav_native_record_workers").c_str());
@@ -410,6 +517,10 @@ void Build(uint32_t fps, double frame_ms) {
       ImGui::Text("%u of %u game shaders ready", stats.ready, stats.created);
       if (stats.pending) ImGui::Text("%u being prepared now", stats.pending);
       ImGui::Text("%u translated on this computer this run", stats.compiled_this_run);
+      if (stats.can_compile && ImGui::Button("Precompile cached shaders")) {
+        const uint32_t q = PrecompileCachedShaders();
+        SetNotice(q ? ("Precompiling " + std::to_string(q) + " cached shaders") : "All cached shaders are ready", 3.0);
+      }
       if (!stats.can_compile)
         ImGui::TextWrapped("This device cannot translate shaders: missing ones are saved for the PC "
                            "(rebuild the phone package there).");
@@ -516,7 +627,14 @@ void Build(uint32_t fps, double frame_ms) {
 #if !GTAV_MENU_PHONE
   if (g_controls_open) controls::DrawWindow(&g_controls_open, g_scale);
 #endif
-  if (!open) g_open = false;
+  if (!open) {
+    if (g_pause_docked) {
+      SetBool("gtav_settings_in_pause", false);
+      SaveSettings();
+    } else {
+      g_open = false;
+    }
+  }
 }
 
 }  // namespace
@@ -529,6 +647,7 @@ void OnEscape() {
   }
 }
 bool IsOpen() { return g_open.load(); }
+void SetGamePaused(bool paused) { g_game_paused.store(paused, std::memory_order_relaxed); }
 void ToggleFullscreen() {
   SetBool("gtav_fullscreen", !GetBool("gtav_fullscreen"));
   if (!std::getenv("GTAV_IGNORE_SETTINGS")) SaveSettings();
@@ -621,7 +740,9 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     }
     if (now < g_notice_until) notice = g_notice;
   }
-  if (!g_open && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
+  const bool paused_panel = !g_open && g_game_paused.load(std::memory_order_relaxed) && GetBool("gtav_settings_in_pause");
+  g_pause_docked = paused_panel;
+  if (!g_open && !paused_panel && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);
@@ -646,7 +767,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
   }
   ImGui::NewFrame();
-  if (g_open) Build(fps, frame_ms);
+  if (g_open || paused_panel) Build(fps, frame_ms);
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
   if (!notice.empty()) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();

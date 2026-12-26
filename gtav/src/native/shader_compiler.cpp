@@ -11,6 +11,7 @@
 #include "../linux_threads.h"
 
 #include "constant_array_fix.h"
+#include "loop_flatten.h"
 #include "spirv_stamp.h"
 #include "paths.h"
 
@@ -185,21 +186,25 @@ bool Run(const std::vector<std::string>& args) {
 #endif
 }
 
-// The sun passes' constant arrays (constant_array_fix.h), fixed in the HLSL file before DXC.
-bool WidenConstantArraysInFile(const fs::path& hlsl) {
+// The sun passes' constant arrays (constant_array_fix.h) and forward-only switch loops
+// (loop_flatten.h), fixed in the HLSL file before DXC.
+void PreprocessHlslInFile(const fs::path& hlsl, const std::string& name) {
   std::ifstream in(hlsl);
   std::stringstream ss;
   ss << in.rdbuf();
   in.close();
   std::string text = ss.str();
-  if (!gtav::native::WidenConstantArrays(text)) return false;
+  const bool widened = gtav::native::WidenConstantArrays(text);
+  const bool flattened = gtav::native::FlattenForwardSwitchLoop(text);
+  if (!widened && !flattened) return;
   std::ofstream(hlsl, std::ios::trunc) << text;
-  return true;
+  if (widened) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
+  if (flattened) REXLOG_INFO("[native] shader {}: forward switch loop flattened", name);
 }
 
 // HLSL -> <spirv>/<name>.spv with the same DXC arguments as the offline census.
 bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
-  if (WidenConstantArraysInFile(hlsl)) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
+  PreprocessHlslInFile(hlsl, name);
   const fs::path spirv = SpirvDirPath();
   const fs::path tmp = spirv / (name + ".spv.tmp"), out = spirv / (name + ".spv");
   const fs::path dxc = DxcPath();
@@ -499,6 +504,33 @@ void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool 
   }
   g_intake.push_back({std::move(name), std::vector<uint8_t>(container, container + size)});
   g_intake_cv.notify_one();
+}
+
+uint32_t PrecompileCachedShaders() {
+  if (!REXCVAR_GET(gtav_native_compile)) return 0;
+  std::error_code ec;
+  const fs::path cache = CacheDir();
+  if (!fs::is_directory(cache, ec)) return 0;
+  const fs::path spirv = SpirvDirPath();
+  fs::create_directories(spirv, ec);
+  uint32_t queued = 0;
+  for (const auto& entry : fs::directory_iterator(cache, ec)) {
+    if (ec || !entry.is_regular_file()) continue;
+    const fs::path p = entry.path();
+    if (p.extension() != ".bin") continue;
+    const std::string name = p.stem().string();
+    if (name.rfind("ps_", 0) != 0 && name.rfind("vs_", 0) != 0) continue;
+    if (fs::exists(spirv / (name + ".spv"), ec) && VariantsOnDisk(name)) continue;
+    {
+      std::lock_guard lock(g_mutex);
+      if (!g_seen.insert(name).second) continue;
+      g_pending.fetch_add(1, std::memory_order_relaxed);
+    }
+    Enqueue(name);
+    queued++;
+  }
+  if (queued) REXLOG_INFO("[native] precompile: queued {} cached shaders missing SPIR-V", queued);
+  return queued;
 }
 
 }  // namespace gtav::native

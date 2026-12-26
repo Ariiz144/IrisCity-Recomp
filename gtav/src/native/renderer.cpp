@@ -100,6 +100,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_flicker_catch, false, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_flicker_min_blocks, 6, "GTAV",
                      "Native renderer: --gtav_native_flicker_catch saves (up to 40) only glitches covering at "
                      "least this many 32-px blocks; smaller ones (often thin poles while driving) are only logged");
+REXCVAR_DEFINE_INT32(gtav_native_flicker_diff, 40, "GTAV",
+                     "Native renderer: --gtav_native_flicker_catch luma delta threshold against both neighbours");
 REXCVAR_DEFINE_BOOL(gtav_native_replay, false, "GTAV",
                     "Native renderer: keep the last 90 presented frames; F8 writes them to logs/replay");
 REXCVAR_DEFINE_BOOL(gtav_native_fps, false, "GTAV", "Native renderer: on-screen frames-per-second counter");
@@ -671,6 +673,54 @@ class Renderer {
     SDL_PushEvent(&copy);
   }
 
+  // Control is the left stick press (stealth on foot) and half of the Ctrl+Super release chord.
+  // Hold the press briefly so Ctrl+Super doesn't drop the player into stealth on every release (#129).
+  static inline bool ctrl_waiting_ = false;
+  static inline bool ctrl_swallowed_ = false;
+  static inline SDL_Event ctrl_down_{};
+  static bool IsCtrl(SDL_Scancode s) { return s == SDL_SCANCODE_LCTRL || s == SDL_SCANCODE_RCTRL; }
+  static bool IsGui(SDL_Scancode s) { return s == SDL_SCANCODE_LGUI || s == SDL_SCANCODE_RGUI; }
+  static Uint32 SendDelayedKeyUp(void* event, SDL_TimerID, Uint32) {
+    auto* e = static_cast<SDL_Event*>(event);
+    ForwardToSdk(e);
+    delete e;
+    return 0;
+  }
+  static void ForwardInput(const SDL_Event* e) {
+    const bool key = e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP;
+    if (!key || !MnkMode() || e->key.windowID != native_window_id_) {
+      ForwardToSdk(e);
+      return;
+    }
+    const SDL_Scancode code = e->key.scancode;
+    if (IsCtrl(code)) {
+      if (e->type == SDL_EVENT_KEY_DOWN) {
+        if (!e->key.repeat) {
+          ctrl_waiting_ = true;
+          ctrl_swallowed_ = false;
+          ctrl_down_ = *e;
+        }
+        return;
+      }
+      if (ctrl_waiting_) {
+        ctrl_waiting_ = false;
+        ForwardToSdk(&ctrl_down_);
+        if (!SDL_AddTimer(100, SendDelayedKeyUp, new SDL_Event(*e))) ForwardToSdk(e);
+      } else if (ctrl_swallowed_) {
+        ctrl_swallowed_ = false;
+      } else {
+        ForwardToSdk(e);
+      }
+      return;
+    }
+    if (ctrl_waiting_ && e->type == SDL_EVENT_KEY_DOWN) {
+      ctrl_waiting_ = false;
+      if (IsGui(code)) ctrl_swallowed_ = true;
+      else ForwardToSdk(&ctrl_down_);
+    }
+    ForwardToSdk(e);
+  }
+
   // --mnk_mouse: mouse look needs the pointer locked to the native window (the SDK locks its
   // hidden one). Released while the menu is open or the window is in the background.
   // Control+Command (Linux: Ctrl+Super) gives the pointer back to the desktop, as in VMware Fusion
@@ -895,7 +945,7 @@ class Renderer {
 #endif
                 MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
-                ForwardToSdk(e);
+                ForwardInput(e);
 #endif
                 return true;
               },
@@ -1055,13 +1105,24 @@ class Renderer {
       std::fclose(f);
     }
     REXLOG_INFO("[native] pipeline cache: {} KB loaded", data.size() / 1024);
+    last_cache_save_ = std::chrono::steady_clock::now();
     plume::SetVulkanPipelineCacheData(std::move(data));
   }
 
   void MaybeSavePipelineCache(uint32_t new_pipelines) {
     pipelines_since_save_ += new_pipelines;
+    if (!pipelines_since_save_) return;
     auto now = std::chrono::steady_clock::now();
-    if (!pipelines_since_save_ || now - last_cache_save_ < std::chrono::seconds(20)) return;
+    if (last_cache_save_.time_since_epoch().count() == 0) {
+      last_cache_save_ = now;
+      return;
+    }
+    const auto elapsed = now - last_cache_save_;
+    // Throttle 69 MB vkGetPipelineCacheData + disk writes during gameplay: save after at least
+    // 16 new pipelines and 2 minutes, or after 5 minutes for a small trickle of new pipelines.
+    const bool enough_new = pipelines_since_save_ >= 16 && elapsed >= std::chrono::seconds(120);
+    const bool trickle_due = elapsed >= std::chrono::seconds(300);
+    if (!enough_new && !trickle_due) return;
     last_cache_save_ = now;
     pipelines_since_save_ = 0;
     // Both the get (vkGetPipelineCacheData copies the whole cache: ~9 ms for 17 MB, a render-thread
@@ -1094,9 +1155,27 @@ class Renderer {
   }
   std::atomic<bool> cache_writing_{false};
 
+  void WaitFenceSubmitted(uint32_t slot) {
+    std::unique_lock lock(fence_mu_);
+    fence_cv_.wait(lock, [this, slot] { return fence_done_[slot] >= fence_pushed_[slot]; });
+  }
+  void MarkFenceSubmitted(uint32_t slot) {
+    {
+      std::lock_guard lock(fence_mu_);
+      fence_done_[slot]++;
+    }
+    fence_cv_.notify_all();
+  }
+  std::mutex fence_mu_;
+  std::condition_variable fence_cv_;
+  uint64_t fence_pushed_[Backend::kFramesInFlight] = {};
+  uint64_t fence_done_[Backend::kFramesInFlight] = {};
+
   // Waits for the slot's previous frame and recycles what it left behind.
   void Retire(uint32_t slot) {
     if (!in_flight_[slot]) return;
+    // Never call vkWaitForFences concurrently with vkQueueSubmit on gtav-submit.
+    WaitFenceSubmitted(slot);
     queue_cmd_->waitForCommandFence(fences_[slot].get());
     in_flight_[slot] = false;
     if (gpu_times_[slot] && gpu_timed_[slot]) {
@@ -1176,11 +1255,13 @@ class Renderer {
       // blocks. At least 6 blocks at least half odd.
       constexpr uint32_t kBw = kGw / 4, kBh = (kGh + 3) / 4;
       uint32_t block_odd[kBw * kBh] = {};
+      const int diff_thr = std::max(1, REXCVAR_GET(gtav_native_flicker_diff));
       for (uint32_t y = 0; y < kGh; y++)
         for (uint32_t x = 0; x < kGw; x++) {
           uint32_t i = y * kGw + x;
           int a = g0[i], b = g1[i], c = grid[i];
-          if (std::abs(b - a) > 40 && std::abs(b - c) > 40 && std::abs(a - c) < 16) block_odd[(y / 4) * kBw + x / 4]++;
+          if (std::abs(b - a) > diff_thr && std::abs(b - c) > diff_thr && std::abs(a - c) < 16)
+            block_odd[(y / 4) * kBw + x / 4]++;
         }
       uint32_t odd = 0, x0 = kGw, y0 = kGh, x1 = 0, y1 = 0;
       for (uint32_t by = 0; by < kBh; by++)
@@ -1191,7 +1272,12 @@ class Renderer {
           }
       if (odd >= 6) {
         flick_count_++;
-        const bool save = odd >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_flicker_min_blocks))) && flick_saved_ < 40;
+        static const uint64_t flick_after = [] {
+          const char* e = std::getenv("GTAV_FLICKER_AFTER");
+          return e ? std::strtoull(e, nullptr, 10) : 0ull;
+        }();
+        const bool save = flick_hist_index_[1] >= flick_after &&
+                          odd >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_flicker_min_blocks))) && flick_saved_ < 40;
         if (save) flick_saved_++;
         REXLOG_INFO("[native] flicker #{}: guest frame {} differs from both neighbours in {} of {} 32-px "
                     "blocks (box {},{}-{},{} of 160x90){}",
@@ -1383,7 +1469,14 @@ class Renderer {
       return;
     }
 #endif
-    if (swapchain_->needsResize()) {
+    // Rebuild when the driver calls the swap chain out of date even if the size didn't change (#111).
+    const bool stale = swap_stale_.exchange(false);
+    if (stale && swap_stale_logs_ < 20) {
+      swap_stale_logs_++;
+      REXLOG_INFO("[native] swap chain out of date ({} failed at guest frame {}): rebuilding it", swap_stale_what_.load(),
+                  frame.index);
+    }
+    if (stale || swapchain_->needsResize()) {
       RetireAll();  // also drains the submit thread
       if (!swapchain_->resize()) {
         framebuffers_.clear();
@@ -1585,15 +1678,25 @@ class Renderer {
     }
 #ifdef __ANDROID__
     if (!acquired) surface_lost_ = true;  // (VK_ERROR_SURFACE_LOST_KHR): SurfaceReady rebuilds it
+#else
+    if (!acquired) {
+      swap_stale_what_ = "acquire";
+      swap_stale_ = true;
+    }
 #endif
     if (!acquired) {
       list_->end();
       if (backend_ok_) backend_.EndFrame(slot);
       const plume::RenderCommandList* lists = list_;
       plume::RenderCommandFence* fence = fences_[slot].get();
-      submitter_.Push([this, lists, fence] {
+      {
+        std::lock_guard lock(fence_mu_);
+        fence_pushed_[slot]++;
+      }
+      submitter_.Push([this, lists, fence, slot] {
         const plume::RenderCommandList* l = lists;
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
+        MarkFenceSubmitted(slot);
       });
       in_flight_[slot] = true;
       slot_ = (slot + 1) % Backend::kFramesInFlight;
@@ -1701,13 +1804,26 @@ class Renderer {
     plume::RenderCommandSemaphore* wait = acquires_[slot].get();
     plume::RenderCommandSemaphore* signal = release_[image].get();
     plume::RenderCommandFence* fence = fences_[slot].get();
-    submitter_.Push([this, lists, wait, signal, fence, image] {
+    {
+      std::lock_guard lock(fence_mu_);
+      fence_pushed_[slot]++;
+    }
+    submitter_.Push([this, lists, wait, signal, fence, image, slot] {
       plume::RenderCommandSemaphore* w = wait;
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = lists;
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
+      MarkFenceSubmitted(slot);
       std::lock_guard lock(present_mutex_);
-      swapchain_->present(image, &sg, 1);
+      const bool presented = swapchain_->present(image, &sg, 1);
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+      if (!presented) {
+        swap_stale_what_ = "present";
+        swap_stale_ = true;
+      }
+#else
+      (void)presented;
+#endif
     });
     auto submit_end = std::chrono::steady_clock::now();
     auto present_end = submit_end;
@@ -1744,6 +1860,7 @@ class Renderer {
     timing_.present_sum += ms(present_end - submit_end);
     if (shot || (backend_ok_ && backend_.Dumping())) {
       // Plume's waitForCommandFence also resets the fence: wait exactly once per submit.
+      WaitFenceSubmitted(slot);
       queue_cmd_->waitForCommandFence(fences_[slot].get());
       in_flight_[slot] = false;
       if (backend_ok_) {
@@ -2074,6 +2191,9 @@ class Renderer {
   std::atomic<bool> started_{false}, failed_{false};
   std::atomic<uint64_t> last_noted_{0}, render_frame_{0};
   std::atomic<int> render_state_{0};
+  std::atomic<bool> swap_stale_{false};
+  std::atomic<const char*> swap_stale_what_{""};
+  uint32_t swap_stale_logs_ = 0;
   std::mutex swap_mutex_, recorded_mutex_;
   std::condition_variable recorded_cv_;
   std::deque<uint64_t> guest_swaps_;

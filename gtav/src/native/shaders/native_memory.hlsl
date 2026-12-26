@@ -55,6 +55,9 @@ void CSResolveToMemory(uint3 id : SV_DispatchThreadID) {
         vk::RawBufferStore<uint>(address, Swap(b.x | (b.y << 8) | (b.z << 16) | (b.w << 24), endian));
     } else if (mode == 2) {  // 32_FLOAT
         vk::RawBufferStore<uint>(address, Swap(asuint(v.x), endian));
+    } else if (mode == 5) {  // 32_32_FLOAT
+        vk::RawBufferStore<uint>(address, Swap(asuint(v.x), endian));
+        vk::RawBufferStore<uint>(address + 4, Swap(asuint(v.y), endian));
     } else {  // 16_16_FLOAT
         vk::RawBufferStore<uint>(address, Swap(f32tof16(v.x) | (f32tof16(v.y) << 16), endian));
     }

@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -84,6 +85,9 @@ REXCVAR_DECLARE(bool, gtav_native_compile);
 REXCVAR_DECLARE(bool, gtav_native_flicker_catch);
 REXCVAR_DEFINE_BOOL(gtav_native_strict_dxt1_resolve, true, "GTAV",
                     "Reject incompatible resolved textures for DXT1 fetches");
+REXCVAR_DEFINE_BOOL(gtav_native_restamp_writebacks, true, "GTAV",
+                    "Small resolves copied back into guest memory are checked for CPU overwrites like the rest "
+                    "(#24, #89, #137: a headshot drawn on road decals after streaming reused its memory)");
 REXCVAR_DEFINE_BOOL(gtav_native_bc1_resolve, true, "GTAV",
                     "Character portraits (#23, #24): 16x16 RGBA16 resolves sampled as DXT1 are reinterpreted as BC1 blocks (desktop)");
 
@@ -101,13 +105,23 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_recheck_frames, 4, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_texture_recheck_frames, 30, "GTAV",
                      "Frames between full re-checks of a large texture (spot checks in between)");
 #endif
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__linux__) && !defined(__ANDROID__)
+#define GTAV_TEXTURE_SAMPLE_FRAMES_DEFAULT 2
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
 #define GTAV_TEXTURE_SAMPLE_FRAMES_DEFAULT 1
 #else
 #define GTAV_TEXTURE_SAMPLE_FRAMES_DEFAULT 1
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_texture_sample_frames, GTAV_TEXTURE_SAMPLE_FRAMES_DEFAULT, "GTAV",
                      "Frames between the sampled checks of a large cached texture (1: every frame it is used)");
+REXCVAR_DEFINE_INT32(gtav_native_msaa, 0, "GTAV",
+                     "Experimental native hardware MSAA on full-width targets (next start): 0 = off (game default), "
+                     "1 = 2x MSAA, 2 = 4x MSAA");
+REXCVAR_DEFINE_INT32(gtav_native_fsr, 0, "GTAV",
+                     "Post-process FSR 1 EASU/RCAS upscaling & sharpening on present (live): "
+                     "0 = off, 1 = quality (0.55), 2 = sharp (0.85)");
+REXCVAR_DEFINE_BOOL(gtav_native_force_anisotropy, false, "GTAV",
+                    "Boost mipmapped repeating color samplers up to gtav_native_max_anisotropy (live)");
 REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
                     "Check cached vertex/index buffers and textures with a full content hash every frame "
                     "(no sampled-hash shortcut for large ones)");
@@ -175,8 +189,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, false, "GTAV",
                     "pass and leave the others unwritten, instead of starting a pass with the smaller set (live)");
 REXCVAR_DEFINE_INT32(gtav_native_cube_every, 1, "GTAV",
                      "Native renderer: the game redraws its reflection cube map (six multisampled faces) every "
-                     "frame. N > 1 redraws it every Nth frame and passes over its draws, clears and resolves on "
-                     "the others: reflections on cars and windows then move at 1/N of the frame rate (live)");
+                     "frame. N > 1 staggers the faces evenly across N frames (2: 3/f, 3: 2/f, 6: 1/f) to avoid "
+                     "alternating-frame spikes (live)");
 REXCVAR_DEFINE_BOOL(gtav_native_depth_clamp, false, "GTAV", "Experiment: depth clamp instead of far/near clipping");
 REXCVAR_DEFINE_DOUBLE(gtav_native_depth_bias_scale, 1.0, "GTAV",
                       "Native renderer (diagnostic, live): multiplier on the constant part of the guest polygon "
@@ -332,7 +346,7 @@ REXCVAR_DEFINE_INT32(gtav_native_hold_max_ms, GTAV_HOLD_MAX_MS_DEFAULT, "GTAV",
                      "Native renderer (live): --gtav_native_hold_lost_frames repeats the last complete frame for "
                      "at least this long (and --gtav_native_hold_max_frames frames) before frames with draws "
                      "missing are shown");
-REXCVAR_DEFINE_DOUBLE(gtav_native_hold_wait_ms, 150.0, "GTAV",
+REXCVAR_DEFINE_DOUBLE(gtav_native_hold_wait_ms, 8.0, "GTAV",
                       "Native renderer (live): while the last complete frame is being repeated, a frame waits up "
                       "to this long in total for its pipelines (--gtav_native_pipeline_wait_ms otherwise)");
 REXCVAR_DEFINE_INT32(gtav_native_warm_gate_s, GTAV_WARM_GATE_DEFAULT, "GTAV",
@@ -378,7 +392,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_copy_resolves, GTAV_COPY_RESOLVES_DEFAULT, "GTAV",
                     "Native renderer: a colour resolve between two textures of the same host format is an image "
                     "copy instead of a render pass with one draw (live)");
-REXCVAR_DEFINE_BOOL(gtav_native_hold_lost_frames, true, "GTAV",
+#if defined(__linux__) && !defined(__ANDROID__)
+#define GTAV_HOLD_LOST_DEFAULT false
+#else
+#define GTAV_HOLD_LOST_DEFAULT true
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_hold_lost_frames, GTAV_HOLD_LOST_DEFAULT, "GTAV",
                     "Show the previous frame again instead of a frame that lost draws to pipelines still "
                     "compiling");
 REXCVAR_DEFINE_BOOL(gtav_native_async_pipelines, true, "GTAV",
@@ -1524,7 +1543,7 @@ class PipelineWarmer {
     int qos = 0;
 #endif
     for (;;) {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || (defined(__linux__) && !defined(__ANDROID__))
       while (demand_ && demand_->load(std::memory_order_acquire) > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
 #endif
@@ -2003,6 +2022,7 @@ struct Backend::Impl {
     uint32_t size = 0;
     uint64_t checked_frame = ~0ull;
     bool written_back = false;  // small resolves copied into guest memory (FrameComplete)
+    uint32_t pending_copies = 0;  // writebacks queued and not yet copied (restamped after each)
   };
   std::unordered_map<uint32_t, ResolveStamp> resolve_stamps;
   uint32_t stale_resolves_logged = 0;
@@ -2129,6 +2149,10 @@ struct Backend::Impl {
   std::vector<std::unique_ptr<RenderBuffer>> dead_buffers;
   std::vector<std::unique_ptr<RenderTextureView>> dead_views;
   std::vector<std::unique_ptr<RenderFramebuffer>> dead_framebuffers;
+  // Buffers/textures whose frame completed, destroyed a few per frame in FrameComplete so cache
+  // eviction batches don't cause 100-500 ms render-thread stalls (#97).
+  std::deque<std::unique_ptr<RenderBuffer>> buffer_graveyard;
+  std::deque<std::unique_ptr<RenderTexture>> texture_graveyard;
 
   void RetireFramebuffers() {
     for (auto& [k, fb] : framebuffers) dead_framebuffers.push_back(std::move(fb));
@@ -2140,9 +2164,12 @@ struct Backend::Impl {
   // gtav_native_rect_gs is live (re-read every frame, for same-run comparisons): pipelines made
   // under the other value than the one the run started with get keys of their own (PipelineKey).
   bool rect_gs_capable = false, rect_gs_start = true;
-  std::unique_ptr<RenderShader> blit_vs, blit_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps, diag_flat_ps, alpha_ps;
+  std::unique_ptr<RenderShader> blit_vs, blit_ps, fsr_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps,
+      depth_msaa_ps, depth_pack_msaa_ps, diag_flat_ps, alpha_ps;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
+  std::unique_ptr<RenderPipeline> depth_pack_msaa_pipeline;
+  std::unique_ptr<RenderPipeline> depth_copy_msaa_pipeline;
   std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> resolve_pipelines;  // by destination format
 
   RenderPipeline* ResolvePipeline(RenderFormat format) {
@@ -2331,12 +2358,15 @@ struct Backend::Impl {
 
   void BlitTo(RenderCommandList* list, uint32_t descriptor, RenderFormat format, bool alpha_view = false) {
     InvalidateDrawState();
-    auto& pipeline = blit_pipelines[uint32_t(format) | (alpha_view ? 0x10000u : 0u)];
+    const int fsr_mode = !alpha_view ? std::clamp(REXCVAR_GET(gtav_native_fsr), 0, 2) : 0;
+    const bool use_fsr = (fsr_mode > 0) && fsr_ps != nullptr;
+    const uint32_t key = uint32_t(format) | (alpha_view ? 0x10000u : 0u) | (use_fsr ? 0x40000u : 0u);
+    auto& pipeline = blit_pipelines[key];
     if (!pipeline) {
       RenderGraphicsPipelineDesc desc;
       desc.pipelineLayout = layout.get();
       desc.vertexShader = blit_vs.get();
-      desc.pixelShader = alpha_view ? alpha_ps.get() : blit_ps.get();
+      desc.pixelShader = alpha_view ? alpha_ps.get() : use_fsr ? fsr_ps.get() : blit_ps.get();
       desc.renderTargetCount = 1;
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
@@ -2348,8 +2378,17 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    uint32_t push[2] = {descriptor, blit_sampler};
-    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    if (use_fsr) {
+      struct FsrPush {
+        uint32_t tex, samp;
+        int32_t pad0, pad1;
+        float sharpness;
+      } push{descriptor, blit_sampler, 0, 0, fsr_mode == 2 ? 0.85f : 0.55f};
+      list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    } else {
+      uint32_t push[2] = {descriptor, blit_sampler};
+      list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    }
     list->drawInstanced(3, 1, 0, 0);
   }
 
@@ -2758,36 +2797,54 @@ struct Backend::Impl {
                   freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0, total_drift_logs = 0;
+  uint32_t descriptor_eviction_batches = 0;
+
+  void RetireCachedTexture(CachedTexture& texture) {
+    if (texture.view) dead_views.push_back(std::move(texture.view));
+    if (texture.texture) {
+      layouts.erase(texture.texture.get());
+      dead_textures.push_back(std::move(texture.texture));
+    }
+    texture_bytes_total -= texture.bytes;
+  }
 
   void EvictTextures() {
     EvictTexturesOverBudget();
-    auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
-    if (available() >= kTextureDescriptors / 10) return;
+    constexpr uint32_t kReclaimThreshold = kTextureDescriptors / 4;
+    constexpr uint32_t kUrgentThreshold = kTextureDescriptors / 10;
+    constexpr uint32_t kEmergencyThreshold = 1024;
+    constexpr uint32_t kBatch = 128;
+    constexpr uint32_t kEmergencyBatch = 512;
+    const uint32_t available = kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size());
+    if (available >= kReclaimThreshold || (available >= kUrgentThreshold && frame % 8)) return;
+
+    uint32_t pending = uint32_t(pending_free_descriptors.size());
+    for (const auto& p : parked) pending += uint32_t(p.pending_free_descriptors.size());
+    if (available + pending >= kReclaimThreshold) return;
+
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
-      if (frame - t.used_frame >= kMinIdleFrames && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
-    uint32_t want = kTextureDescriptors / 5, freed = 0, released = 0;
-    for (const auto& [used, key] : idle) {
-      if (available() + freed >= want) break;
+      if (t.descriptor >= kFirstTextureDescriptor && frame - t.used_frame >= kMinIdleFrames)
+        idle.emplace_back(t.used_frame, key);
+    const uint32_t batch = available < kEmergencyThreshold ? kEmergencyBatch : kBatch;
+    const size_t count = std::min({idle.size(), size_t(batch), size_t(kReclaimThreshold - available - pending)});
+    if (!count) return;
+    std::partial_sort(idle.begin(), idle.begin() + count, idle.end());
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t key = idle[i].second;
       auto it = textures.find(key);
       CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) {
-        pending_free_descriptors.push_back(t.descriptor);
-        freed++;
-      }
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
-      texture_bytes_total -= t.bytes;
+      pending_free_descriptors.push_back(t.descriptor);
+      RetireCachedTexture(t);
       textures.erase(it);
-      released++;
     }
-    if (released) texture_memo.fill({});
-    textures_evicted += released;
-    REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
-                "({} descriptors back after this frame; {} released so far, {} cached)",
-                available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
+    texture_memo.fill({});
+    textures_evicted += uint32_t(count);
+    if (++descriptor_eviction_batches <= 20 || descriptor_eviction_batches % 100 == 0)
+      REXLOG_INFO("[native] texture cache: {} free descriptors left, queued {} idle textures for retirement "
+                  "({} descriptors already pending; {} released so far, {} cached)",
+                  available, count, pending, textures_evicted, textures.size());
   }
 
   uint32_t AllocDescriptor() {
@@ -2827,19 +2884,31 @@ struct Backend::Impl {
   uint32_t kept_targets = 0;  // draws that kept the bound pass's larger target set (--gtav_native_keep_targets)
 
   // --gtav_native_cube_every. In the frame's command order the reflection cube is six times
-  // "clear, 20-90 draws into one multisampled colour target, resolve into a cube face". On a frame
-  // that does not redraw it those commands are marked here and Execute passes over them, so the
-  // cube texture keeps what the last redraw resolved (the guest memory behind it too: the
-  // write-back is part of the resolve). Only faces that have been resolved into the texture
-  // before, and only the unbroken run of draws and clears on the resolve's source target right
-  // before it: anything else in between (another resolve, a query) ends the run, and the draws
-  // before it are recorded as usual.
+  // "clear, 20-90 draws into one multisampled colour target, resolve into a cube face".
+  // Instead of skipping all 6 faces on odd frames and redrawing all 6 on even frames (which caused
+  // a ~250-300 draw / 3-5 ms alternating-frame sawtooth on Tiger Lake Iris Xe), stagger faces
+  // evenly across frames:
+  //   N = 1: all 6 faces every frame
+  //   N = 2: 3 faces per frame (faces 0,2,4 then 1,3,5)
+  //   N = 3: 2 faces per frame (faces 0,3 / 1,4 / 2,5)
+  //   N = 6: 1 face per frame  (completely flat 6-frame cycle)
+  //   N > 6: 1 face every (N / 6) frames
+  // Only faces that have been resolved into the texture before are skipped, and only the unbroken
+  // run of draws and clears on the resolve's source target right before it: anything else in
+  // between (another resolve, a query) ends the run, and the draws before it are recorded as usual.
   std::vector<uint8_t> skip_commands;  // per command of the frame; empty: none
   uint32_t cube_skipped = 0;           // draws passed over (stats)
   void MarkCubeSkips(const FramePacket& f) {
     skip_commands.clear();
     const int every = REXCVAR_GET(gtav_native_cube_every);
-    if (every <= 1 || frame % uint64_t(every) == 0) return;
+    if (every <= 1) return;
+    auto should_skip_face = [&](uint32_t face) -> bool {
+      if (every <= 6) {
+        return (face % uint32_t(every)) != uint32_t(frame % uint64_t(every));
+      }
+      const uint64_t step = uint64_t(std::max(1, every / 6));
+      return (frame % step) != 0 || face != uint32_t((frame / step) % 6);
+    };
     for (size_t i = 0; i < f.commands.size(); i++) {
       if (f.commands[i].kind != CommandKind::kResolve) continue;
       const ResolveCommand& rc = f.resolves[f.commands[i].index];
@@ -2848,6 +2917,7 @@ struct Backend::Impl {
       const uint32_t base = FetchBaseAddress(words) & 0x1FFFFFFF;
       const uint32_t dw = (words[2] & 0x1FFF) + 1, dh = ((words[2] >> 13) & 0x1FFF) + 1;
       if (source >= 4 || !base || ((words[5] >> 9) & 3) != 3 || dw != dh || rc.dest_level || rc.dest_face >= 6) continue;
+      if (!should_skip_face(rc.dest_face)) continue;
       const uint8_t* r = f.At(rc.regs);
       const auto surface = regs::Surface(r);
       if (!surface.msaa) continue;
@@ -2994,6 +3064,7 @@ struct Backend::Impl {
     blit_sampler = Sampler(linear);
     blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
     blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
+    fsr_ps = device->createShader(g_native_fsr_ps, sizeof(g_native_fsr_ps), "PSFsr", RenderShaderFormat::SPIRV);
     rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
                                        RenderShaderFormat::SPIRV);
     // Metal (MoltenVK) has no geometry shaders: rect lists are expanded on the CPU instead.
@@ -3031,6 +3102,12 @@ struct Backend::Impl {
       dp.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
       dp.renderTargetBlend[0] = RenderBlendDesc::Copy();
       depth_pack_pipeline = device->createGraphicsPipeline(dp);
+      depth_pack_msaa_ps = device->createShader(g_native_depth_pack_msaa_ps, sizeof(g_native_depth_pack_msaa_ps),
+                                                "PSDepthPackMsaa", RenderShaderFormat::SPIRV);
+      if (depth_pack_msaa_ps) {
+        dp.pixelShader = depth_pack_msaa_ps.get();
+        depth_pack_msaa_pipeline = device->createGraphicsPipeline(dp);
+      }
     }
     {
       RenderDescriptorSetBuilder textures;
@@ -3124,6 +3201,12 @@ struct Backend::Impl {
     dc.renderTargetFormat[0] = RenderFormat::R32_FLOAT;
     dc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     depth_copy_pipeline = device->createGraphicsPipeline(dc);
+    depth_msaa_ps = device->createShader(g_native_depth_msaa_ps, sizeof(g_native_depth_msaa_ps), "PSDepthMsaa",
+                                         RenderShaderFormat::SPIRV);
+    if (depth_msaa_ps) {
+      dc.pixelShader = depth_msaa_ps.get();
+      depth_copy_msaa_pipeline = device->createGraphicsPipeline(dc);
+    }
     PrepareSpirvDir();
     {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
@@ -3281,7 +3364,22 @@ struct Backend::Impl {
     return f == regs::ColorFormat::k2_10_10_10 || f == regs::ColorFormat::k2_10_10_10As10_10_10_10;
   }
 
+  uint32_t PromotedMsaa(uint32_t pitch, uint32_t msaa) const {
+    if (msaa == 0 && pitch >= 1280) {
+      const int req_msaa = REXCVAR_GET(gtav_native_msaa);
+      if (req_msaa > 0 && depth_copy_msaa_pipeline && depth_pack_msaa_pipeline)
+        return uint32_t(std::clamp(req_msaa, 1, 2));
+    }
+    return msaa;
+  }
+
+  uint32_t decode_fail_logged = 0;
+
   RenderTarget* Target(uint32_t base, uint32_t format, bool depth, uint32_t pitch, uint32_t msaa, uint32_t height) {
+    // Experimental native hardware MSAA (--gtav_native_msaa): promote full-width 1x targets at creation.
+    const uint32_t orig_msaa = msaa;
+    msaa = PromotedMsaa(pitch, msaa);
+    const bool promoted_msaa = (orig_msaa == 0 && msaa != 0);
     if (!depth) format = StorageFormat(format);
     // Depth: D24S8 and D24FS8 at one EDRAM base are the same memory (and one host format here), so
     // they share a target; keyed apart, a pass naming the other format tested an empty depth buffer.
@@ -3330,13 +3428,20 @@ struct Backend::Impl {
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
-    t.scale = rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
+    // Allow render scaling on promoted 1x -> MSAA targets (e.g. 960x540 2x MSAA cuts Iris Xe load ~44%
+    // compared to 1280x720 2x MSAA). Native game 4x MSAA cube/water surfaces stay at 1.0x.
+    t.scale = rs != 1.0f && (msaa == 0 || promoted_msaa) && pitch >= 1280 ? rs : 1.0f;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
     t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
                                             : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
     if (old_texture && grow_list) {
+      if (!depth && !msaa && REXCVAR_GET(gtav_native_zero_new_targets)) {
+        // ZeroTexture leaves t.texture in COPY_DEST; serialize its CopyBufferToImage before CopyImage.
+        grow_list->barriers(RenderBarrierStage::COPY,
+                            RenderTextureBarrier(t.texture.get(), RenderTextureLayout::COPY_DEST));
+      }
       Transition(grow_list, old_texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST);
       RenderBox box(0, 0, int32_t(Sz(std::min(old_width, t.width), t.scale)),
@@ -3349,7 +3454,7 @@ struct Backend::Impl {
       layouts.erase(old_texture.get());
       dead_textures.push_back(std::move(old_texture));
     }
-    if (msaa == 0) {  // sampled by resolves (depth through its depth aspect)
+    if (msaa == 0 || depth) {  // sampled by resolves (depth through its depth/stencil aspects, including MSAA)
       t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
       t.descriptor = AllocDescriptor();
       texture_set->setTexture(t.descriptor, t.texture.get(),
@@ -3576,28 +3681,55 @@ struct Backend::Impl {
       return t.descriptor;
     }
     ScopedMs timer{t_texture};
-    DecodedTexture dec;
+    using TexClock = std::chrono::steady_clock;
+    auto ms_since = [](TexClock::time_point a, TexClock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tx_t0 = TexClock::now();
+    thread_local DecodedTexture dec;
+    dec.data.clear();
     if (!DecodeGuestTexture(words, &dec)) {
       t.failed = true;
+      if (decode_fail_logged++ < 16)
+        REXLOG_WARN("[native] texture decode failed {:08X} ({}x{}, fmt {}, dim {}) -> kNull2D", base & 0x1FFFFFFF,
+                    (words[2] & 0x1FFF) + 1, ((words[2] >> 13) & 0x1FFF) + 1, words[1] & 0x3F, dim);
       return dim == 2 ? kNull3D : kNull2D;
     }
+    const auto tx_t1 = TexClock::now();
     uint64_t content = Hash(dec.data.data(), std::min<size_t>(dec.data.size(), 1 << 20));
+    const auto tx_t2 = TexClock::now();
     t.checked_frame = frame;
     t.raw_hash = raw;
     texture_bytes_total += dec.data.size() - t.bytes;
     t.bytes = dec.data.size();
-    if (t.texture && t.content == content) return t.descriptor;
+    static uint32_t slow_tex_logged = 0;
+    if (t.texture && t.content == content) {
+      const double total_ms = ms_since(tx_t0, tx_t2);
+      if (total_ms >= 10.0 && slow_tex_logged < 40) {
+        slow_tex_logged++;
+        REXLOG_INFO("[native] slow texture check {:08X} ({}x{}, fmt {}, mips {}, {} KB) at f={}: {:.1f} ms "
+                    "(decode {:.1f}, hash {:.1f})",
+                    base & 0x1FFFFFFF, dec.width, dec.height, words[1] & 0x3F, dec.mip_count,
+                    dec.data.size() / 1024, frame, total_ms, ms_since(tx_t0, tx_t1), ms_since(tx_t1, tx_t2));
+      }
+      return t.descriptor;
+    }
     t.content = content;
-    t.all_zero = std::all_of(dec.data.begin(), dec.data.end(), [](uint8_t b) { return b == 0; });
-    if (t.all_zero && zero_textures_logged < 40) {
-      zero_textures_logged++;
-      REXLOG_INFO("[native] texture {:08X} ({}x{}, format {}) is all zero at frame {}", base & 0x1FFFFFFF,
-                  dec.width, dec.height, words[1] & 0x3F, frame);
+    if (zero_textures_logged < 40 || dumping) {
+      t.all_zero = std::all_of(dec.data.begin(), dec.data.end(), [](uint8_t b) { return b == 0; });
+      if (t.all_zero && zero_textures_logged < 40) {
+        zero_textures_logged++;
+        REXLOG_INFO("[native] texture {:08X} ({}x{}, format {}) is all zero at frame {}", base & 0x1FFFFFFF,
+                    dec.width, dec.height, words[1] & 0x3F, frame);
+      }
+    } else {
+      t.all_zero = false;
     }
     if (t.texture && t.format != dec.format) {  // same guest texture, other host format: new texture
       dead_textures.push_back(std::move(t.texture));
       dead_views.push_back(std::move(t.view));
     }
+    const auto tx_t3 = TexClock::now();
     if (!t.texture) {
       t.format = dec.format;
       t.texture = device->createTexture(
@@ -3610,8 +3742,11 @@ struct Backend::Impl {
       if (t.descriptor < kFirstTextureDescriptor) t.descriptor = AllocDescriptor();
       texture_set->setTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
     }
+    const auto tx_t4 = TexClock::now();
     auto staging = upload.AllocateShared(dec.data.size(), 512);
+    const auto tx_t5 = TexClock::now();
     std::memcpy(staging.cpu, dec.data.data(), dec.data.size());
+    const auto tx_t6 = TexClock::now();
     Transition(list, t.texture.get(), RenderTextureLayout::COPY_DEST);
     for (uint32_t m = 0; m < dec.mip_count; m++) {
       const auto& mip = dec.mips[m];
@@ -3621,6 +3756,16 @@ struct Backend::Impl {
                                                                          staging.offset + mip.offset));
     }
     Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
+    const auto tx_t7 = TexClock::now();
+    const double total_ms = ms_since(tx_t0, tx_t7);
+    if (total_ms >= 10.0 && slow_tex_logged < 40) {
+      slow_tex_logged++;
+      REXLOG_INFO("[native] slow texture upload {:08X} ({}x{}, fmt {}, mips {}, {} KB) at f={}: {:.1f} ms "
+                  "(decode {:.1f}, hash {:.1f}, create {:.1f}, alloc {:.1f}, copy {:.1f}, cmd {:.1f})",
+                  base & 0x1FFFFFFF, dec.width, dec.height, words[1] & 0x3F, dec.mip_count,
+                  dec.data.size() / 1024, frame, total_ms, ms_since(tx_t0, tx_t1), ms_since(tx_t1, tx_t2),
+                  ms_since(tx_t3, tx_t4), ms_since(tx_t4, tx_t5), ms_since(tx_t5, tx_t6), ms_since(tx_t6, tx_t7));
+    }
     stat_textures++;
     return t.descriptor;
   }
@@ -3660,8 +3805,15 @@ struct Backend::Impl {
       s.minFilter = ((words[3] >> 21) & 3) == 1 ? RenderFilter::LINEAR : RenderFilter::NEAREST;
       s.mipmapMode = mip_filter == 1 ? RenderMipmapMode::LINEAR : RenderMipmapMode::NEAREST;
     }
+    const uint32_t max_aniso = uint32_t(std::max(1, REXCVAR_GET(gtav_native_max_anisotropy)));
     s.maxAnisotropy = aniso >= 2 ? 1u << (aniso - 1) : 1;
-    s.maxAnisotropy = std::min<uint32_t>(s.maxAnisotropy, uint32_t(std::max(1, REXCVAR_GET(gtav_native_max_anisotropy))));
+    if (REXCVAR_GET(gtav_native_force_anisotropy) && max_aniso >= 2 && !base_map &&
+        s.minFilter == RenderFilter::LINEAR && s.magFilter == RenderFilter::LINEAR &&
+        s.mipmapMode == RenderMipmapMode::LINEAR &&
+        (s.addressU == RenderTextureAddressMode::WRAP || s.addressV == RenderTextureAddressMode::WRAP)) {
+      s.maxAnisotropy = std::max(s.maxAnisotropy, max_aniso);
+    }
+    s.maxAnisotropy = std::min<uint32_t>(s.maxAnisotropy, max_aniso);
     s.anisotropyEnabled = s.maxAnisotropy >= 2;
     s.minLOD = float((words[4] >> 2) & 15);
     s.maxLOD = base_map ? s.minLOD + 0.25f : float((words[4] >> 6) & 15);
@@ -4353,21 +4505,19 @@ struct Backend::Impl {
     bool valid = false;
   };
   // The shared block (texture/sampler slots, booleans, alpha threshold) is the same for most
-  // consecutive draws: reuse the previous draw's upload when the 1,792 bytes match (a memcmp is
-  // far cheaper than writing them to write-combined memory again, ~7 MB a frame at 3,600 draws).
+  // consecutive draws: reuse the previous draw's upload when the active prefix matches (768 bytes
+  // for non-indirect draws, 1,792 for indirect draws with vfetchIndirect records).
   struct LastShared {
     alignas(16) uint8_t cpu[2][kSharedConstantsSize];  // [cur]: the last upload; a draw builds into the other
     uint32_t cur = 0;
     UploadAllocation gpu{};
     bool valid = false;
+    bool indirect = false;  // true when the last uploaded block holds indirect fetch records (>= 768)
   };
 
-  // Big-endian 16- or 32-bit indices to host order, 16 bytes at a time.
-  GTAV_SWAP16_TARGET static void SwapIndices(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
-    uint32_t i = 0;
-    for (; i + 16 <= bytes; i += 16) Swap16Bytes(out + i, in + i, unit);
-    for (; i + unit <= bytes; i += unit)
-      for (uint32_t b = 0; b < unit; b++) out[i + b] = in[i + unit - 1 - b];
+  // Big-endian 16- or 32-bit indices to host order (AVX2 32 B/step on x86-64, NEON 32 B/step on arm64).
+  static void SwapIndices(uint8_t* out, const uint8_t* in, uint32_t bytes, uint32_t unit) {
+    SwapBytesUnit(out, in, bytes, unit);
   }
 
   void Draw(RenderCommandList* list, const FramePacket& f, const DrawCommand& d) {
@@ -5388,7 +5538,7 @@ struct Backend::Impl {
     }
     const RenderFramebuffer* fb_before = bound_fb;
     BindTargets(list, bind_color, bind_count, depth);
-    if (bound_fb != fb_before) ResetDrawState(kDsPipeline | kDsViewports);  // a new render pass: rebind conservatively
+    if (bound_fb != fb_before) ResetDrawState(kDsPipeline | kDsViewports | kDsScissor | kDsBias);  // a new render pass: rebind conservatively
 
     // Index data: draws without any are skipped (after their targets are bound).
     rec.index_buffer = nullptr;
@@ -5794,7 +5944,8 @@ struct Backend::Impl {
     if (!same_shared) {
       std::memcpy(shared_cpu, rec.slots, 192 * 4);
       std::memcpy(shared_cpu + 128 * 4, rec.words, sizeof(rec.words));
-      std::memset(shared_cpu + 192 * 4, 0, kSharedConstantsSize - 192 * 4);
+      // Only indirect vertex-fetch shaders read bytes 768..1791 (vfetchIndirect records).
+      if (rec.indirect) std::memset(shared_cpu + 192 * 4, 0, kSharedConstantsSize - 192 * 4);
     }
     rc.prof.Mark(rc.prof.consts);
 
@@ -5966,15 +6117,18 @@ struct Backend::Impl {
     if (same_shared) {
       shared = rc.last_shared.gpu;
     } else {
-      if (const_reuse && rc.last_shared.valid &&
-          std::memcmp(rc.last_shared.cpu[rc.last_shared.cur], shared_cpu, kSharedConstantsSize) == 0) {
+      const uint32_t shared_bytes = rec.indirect ? kSharedConstantsSize : kIndirectFetchRecords;
+      if (const_reuse && rc.last_shared.valid && rc.last_shared.indirect == rec.indirect &&
+          std::memcmp(rc.last_shared.cpu[rc.last_shared.cur], shared_cpu, shared_bytes) == 0) {
         shared = rc.last_shared.gpu;
       } else {
+        // Keep the ring allocation full-size (kSharedConstantsSize) so mobile UBO bounds stay 1792 B.
         shared = ContextUpload(rc, kSharedConstantsSize);
-        std::memcpy(shared.cpu, shared_cpu, kSharedConstantsSize);
+        std::memcpy(shared.cpu, shared_cpu, shared_bytes);
         rc.last_shared.cur ^= 1;  // the block just built becomes the one to compare against
         rc.last_shared.gpu = shared;
         rc.last_shared.valid = true;
+        rc.last_shared.indirect = rec.indirect;
       }
       // (With fetch records the block holds more than the record's slots and words.)
       rc.shared_slots = rec.indirect ? nullptr : rec.slots;
@@ -6209,12 +6363,13 @@ struct Backend::Impl {
     // phone pass clears 2D0 while it reads 7e3 and then draws 8888, which kept the stale 8888
     // contents (a box around the phone). A clear wipes the memory, so clear every alias of it.
     auto surface = regs::Surface(r);
+    const uint32_t eff_msaa = PromotedMsaa(surface.pitch, surface.msaa);
     for (uint32_t i = 0; i < count; i++) {
       if (!(c.flags & (1u << i))) continue;
       uint32_t base = regs::Color(r, int(i)).base;
       for (auto& [key, t] : this->targets) {  // the member map (the local `targets` are this clear's)
         if (&t == targets[i] || t.depth || !t.texture || (key & 0xFFF) != base || ((key >> 17) & 0x3FFF) != surface.pitch ||
-            (key >> 31) != surface.msaa)
+            (key >> 31) != eff_msaa)
           continue;
         RenderTarget* alias = &t;
         BindTargets(list, &alias, 1, nullptr);
@@ -6230,7 +6385,7 @@ struct Backend::Impl {
     static const std::string alpha1 = std::getenv("GTAV_NATIVE_GBUF_ALPHA1") ? std::getenv("GTAV_NATIVE_GBUF_ALPHA1") : "600";
     if ((c.flags & 1) && regs::Color(r, 0).base == 0x180 && alpha1 != "none") {
       for (auto& [key, t] : this->targets) {
-        if (t.depth || !t.texture || ((key >> 17) & 0x3FFF) != surface.pitch || (key >> 31) != surface.msaa ||
+        if (t.depth || !t.texture || ((key >> 17) & 0x3FFF) != surface.pitch || (key >> 31) != eff_msaa ||
             ((key >> 12) & 0xF) != 0 || ("," + alpha1 + ",").find(fmt::format(",{:X},", key & 0xFFF)) == std::string::npos)
           continue;
         RenderTarget* rt = &t;
@@ -6281,7 +6436,8 @@ struct Backend::Impl {
     list->setViewports(RenderViewport(float(spx), float(spy), float(sx2 - sx1), float(sy2 - sy1)));
     list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
     list->setGraphicsPipelineLayout(layout.get());
-    list->setPipeline(depth_pack_pipeline.get());
+    list->setPipeline(src->msaa && depth_pack_msaa_pipeline ? depth_pack_msaa_pipeline.get()
+                                                            : depth_pack_pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
@@ -6394,6 +6550,9 @@ struct Backend::Impl {
       case RenderFormat::R8G8B8A8_UNORM: g->mode = 1, g->bpp_log2 = 2; break;
       case RenderFormat::R32_FLOAT: g->mode = 2, g->bpp_log2 = 2; break;
       case RenderFormat::R16G16_FLOAT: g->mode = 3, g->bpp_log2 = 2; break;
+      // The ocean simulation resolves the height field's world offset (UpdateOffset.xy) to a 1x1
+      // 32_32_FLOAT target (0473C000) that the CPU reads for buoyancy (#105).
+      case RenderFormat::R32G32_FLOAT: g->mode = 5, g->bpp_log2 = 3; break;
       default: return false;
     }
     const uint32_t* w = r.fetch_words;
@@ -6490,6 +6649,8 @@ struct Backend::Impl {
   struct Writeback {
     uint32_t address;
     uint64_t offset, size;
+    uint32_t width = 0, height = 0, pitch = 0, bpp_log2 = 0;
+    bool linear = false;
     bool r8_tiled = false;
   };
   std::vector<Writeback> writebacks;
@@ -6588,7 +6749,9 @@ struct Backend::Impl {
                               RenderBufferFlag::DEVICE_ADDRESSABLE));
       writeback_gpu = writeback_buffer->getDeviceAddress();
     }
-    resolve_stamps[address].written_back = true;
+    auto& st = resolve_stamps[address];
+    st.written_back = true;
+    st.pending_copies++;
     if (defer_writebacks || (fetch_resolves && use_fetch_resolves)) {
       // Written at the end of the frame (FlushWritebacks) instead of a compute dispatch here: each
       // was a compute encoder between two render passes (~25 a frame, ~1.8 ms of GPU gaps on the
@@ -6596,17 +6759,26 @@ struct Backend::Impl {
       // in the frame is written once, in its final state, in the order of its last resolve.
       for (size_t i = 0; i < pending_writebacks.size(); i++) {
         if (pending_writebacks[i].r != &r || pending_writebacks[i].address != address) continue;
-        auto p = pending_writebacks[i];
-        pending_writebacks.erase(pending_writebacks.begin() + i);
-        pending_writebacks.push_back(p);
-        for (size_t j = 0; j < writebacks.size(); j++)
-          if (writebacks[j].offset == p.offset) {
-            auto w = writebacks[j];
-            writebacks.erase(writebacks.begin() + j);
-            writebacks.push_back(w);
-            break;
-          }
-        return;
+        // Reuse the slot only if it still fits; always refresh layout metadata in case fetch_words changed.
+        if (g.size <= pending_writebacks[i].g.size) {
+          pending_writebacks[i].g = g;
+          auto p = pending_writebacks[i];
+          pending_writebacks.erase(pending_writebacks.begin() + i);
+          pending_writebacks.push_back(p);
+          for (size_t j = 0; j < writebacks.size(); j++)
+            if (writebacks[j].offset == p.offset) {
+              auto w = writebacks[j];
+              w.size = g.size;
+              w.width = r.width, w.height = r.height;
+              w.pitch = g.pitch, w.bpp_log2 = g.bpp_log2;
+              w.linear = g.linear, w.r8_tiled = map_r8;
+              writebacks.erase(writebacks.begin() + j);
+              writebacks.push_back(w);
+              break;
+            }
+          return;
+        }
+        break;
       }
     }
     uint64_t offset = (writeback_used + 255) & ~255ull;
@@ -6616,7 +6788,7 @@ struct Backend::Impl {
       pending_writebacks.push_back({&r, address, offset, g});
     else
       WriteGuestLayout(list, r, g, writeback_buffer.get(), writeback_gpu + offset);
-    writebacks.push_back({address, offset, g.size, map_r8});
+    writebacks.push_back({address, offset, g.size, r.width, r.height, g.pitch, g.bpp_log2, g.linear, map_r8});
   }
   struct PendingWriteback {
     ResolvedTexture* r;
@@ -6639,8 +6811,8 @@ struct Backend::Impl {
     auto& t = msaa_scratch[key];
     if (!t.texture) {
       t.format = src->format;
-      t.width = src->width;
-      t.height = src->height;
+      t.width = Sz(src->width, src->scale);
+      t.height = Sz(src->height, src->scale);
       t.msaa = 0;
       t.texture = device->createTexture(RenderTextureDesc::ColorTarget(t.width, t.height, t.format));
       t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
@@ -6865,21 +7037,30 @@ struct Backend::Impl {
     // Shown with draws missing (no complete frame yet, or the repeat ran out): it is not kept as
     // the frame to repeat.
     if (lost) return nullptr;
-    if (!held || held_width != front.width || held_height != front.height || held_format != front.format) {
+    const uint32_t width = Sz(front.width, front.scale), height = Sz(front.height, front.scale);
+    if (!held || held_width != width || held_height != height || held_format != front.format) {
+      auto texture = device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, front.format));
+      auto view = texture ? texture->createTextureView(RenderTextureViewDesc::Texture2D(front.format)) : nullptr;
+      const uint32_t new_descriptor = view ? AllocDescriptor() : kOverflow;
+      if (new_descriptor < kFirstTextureDescriptor) {
+        held_valid = false;
+        return nullptr;
+      }
       if (held) {
         layouts.erase(held.get());
         dead_textures.push_back(std::move(held));
+        dead_views.push_back(std::move(held_view));
+        pending_free_descriptors.push_back(held_descriptor);
       }
-      held = device->createTexture(
-          RenderTextureDesc::Texture2D(Sz(front.width, front.scale), Sz(front.height, front.scale), 1, front.format));
-      held_view = held->createTextureView(RenderTextureViewDesc::Texture2D(front.format));
-      if (!held_descriptor) held_descriptor = AllocDescriptor();
+      held = std::move(texture);
+      held_view = std::move(view);
+      held_descriptor = new_descriptor;
       texture_set->setTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
-      held_width = front.width, held_height = front.height, held_format = front.format;
+      held_width = width, held_height = height, held_format = front.format;
     }
     Transition(list, front.texture.get(), RenderTextureLayout::COPY_SOURCE);
     Transition(list, held.get(), RenderTextureLayout::COPY_DEST);
-    RenderBox box(0, 0, int32_t(Sz(front.width, front.scale)), int32_t(Sz(front.height, front.scale)));
+    RenderBox box(0, 0, int32_t(width), int32_t(height));
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(held.get()),
                             RenderTextureCopyLocation::Subresource(front.texture.get()), 0, 0, 0, &box);
     Transition(list, held.get(), RenderTextureLayout::SHADER_READ);
@@ -6930,14 +7111,21 @@ struct Backend::Impl {
     } else {
       auto d = regs::Depth(r);
       src = Target(d.base, d.float24, true, surface.pitch, surface.msaa, dh);
-      if (src->msaa || !src->descriptor) return;  // TODO: multisampled depth resolves
+      if (!src->descriptor) return;
+      if (src->msaa && !depth_copy_msaa_pipeline) return;
     }
     RenderFormat guest_dst = ResolveDestFormat(words[1] & 0x3F);
     RenderFormat dst_format = depth_resolve                         ? RenderFormat::R32_FLOAT
                               : guest_dst != RenderFormat::UNKNOWN ? guest_dst
                                                                     : src->format;
-    // A multisampled source is resolved by the hardware, which needs matching formats.
-    if (!depth_resolve && src->msaa) dst_format = src->format;
+    // Multisampled color resolves must still run PSResolve (via MsaaScratch) whenever the guest
+    // expects 7e3 encoding, fixed16 scaling, a different format, or HDR float NaN/Inf sanitization.
+    const bool msaa_need_convert =
+        !depth_resolve && src->msaa &&
+        (src->float_data || IsFixed16(src->format) != IsFixed16(dst_format) || src->format != dst_format ||
+         src->format == RenderFormat::R16G16B16A16_FLOAT || src->format == RenderFormat::R16G16_FLOAT ||
+         src->format == RenderFormat::R32_FLOAT);
+    if (!depth_resolve && src->msaa && !msaa_need_convert) dst_format = src->format;
     // Cube destinations get six faces, mip-chained ones their mips. These are written by the
     // copy shader; a multisampled source is first resolved into a single-sampled scratch target.
     bool cube = ((words[5] >> 9) & 3) == 3 && dw == dh;
@@ -6945,7 +7133,7 @@ struct Backend::Impl {
     mips = std::min(mips, 32u - uint32_t(std::countl_zero(std::max(dw, dh))));
     uint32_t layers = cube ? 6 : 1;
     bool subresources = mips > 1 || layers > 1;
-    bool shader_copy = depth_resolve || !src->msaa || subresources;
+    bool shader_copy = depth_resolve || !src->msaa || subresources || msaa_need_convert;
     if (!shader_copy) mips = 1;
     if (rc.dest_level >= mips || rc.dest_face >= layers) {
       if (dumping)
@@ -7044,8 +7232,15 @@ struct Backend::Impl {
       RenderTarget& scratch = MsaaScratch(src);
       Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
       Transition(list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
-      RenderRect rect{int32_t(x1), int32_t(y1), int32_t(x2), int32_t(y2)};
-      list->resolveTextureRegion(scratch.texture.get(), x1, y1, src->texture.get(), &rect);
+      const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
+                    sy2 = Sc(int32_t(y2), s);
+      const int32_t mw = int32_t(Sz(src->width, s)), mh = int32_t(Sz(src->height, s));
+      const int32_t rx1 = std::clamp(sx1, 0, mw), ry1 = std::clamp(sy1, 0, mh);
+      const int32_t rx2 = std::clamp(sx2, rx1, mw), ry2 = std::clamp(sy2, ry1, mh);
+      if (rx2 > rx1 && ry2 > ry1) {
+        RenderRect rect{rx1, ry1, rx2, ry2};
+        list->resolveTextureRegion(scratch.texture.get(), uint32_t(rx1), uint32_t(ry1), src->texture.get(), &rect);
+      }
       Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
       src_descriptor = scratch.descriptor;
     }
@@ -7114,7 +7309,9 @@ struct Backend::Impl {
       list->setViewports(RenderViewport(float(spx), float(spy), float(sx2 - sx1), float(sy2 - sy1)));
       list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
       list->setGraphicsPipelineLayout(layout.get());
-      list->setPipeline(depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format));
+      list->setPipeline(depth_resolve ? (src->msaa && depth_copy_msaa_pipeline ? depth_copy_msaa_pipeline.get()
+                                                                               : depth_copy_pipeline.get())
+                                      : ResolvePipeline(dst_format));
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
@@ -7136,14 +7333,25 @@ struct Backend::Impl {
     } else if (src->msaa) {
       Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
       Transition(list, dst.texture.get(), RenderTextureLayout::RESOLVE_DEST);
-      RenderRect rect{int32_t(x1), int32_t(y1), int32_t(x2), int32_t(y2)};
-      list->resolveTextureRegion(dst.texture.get(), px, py, src->texture.get(), &rect);
+      const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
+                    sy2 = Sc(int32_t(y2), s), spx = Sc(int32_t(px), s), spy = Sc(int32_t(py), s);
+      const int32_t mw = int32_t(Sz(src->width, s)), mh = int32_t(Sz(src->height, s));
+      const int32_t rx1 = std::clamp(sx1, 0, mw), ry1 = std::clamp(sy1, 0, mh);
+      const int32_t rx2 = std::clamp(sx2, rx1, mw), ry2 = std::clamp(sy2, ry1, mh);
+      if (rx2 > rx1 && ry2 > ry1) {
+        RenderRect rect{rx1, ry1, rx2, ry2};
+        list->resolveTextureRegion(dst.texture.get(), uint32_t(std::max(0, spx)), uint32_t(std::max(0, spy)),
+                                   src->texture.get(), &rect);
+      }
     } else {
       Transition(list, src->texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(list, dst.texture.get(), RenderTextureLayout::COPY_DEST);
-      RenderBox box{int32_t(x1), int32_t(y1), int32_t(x2), int32_t(y2), 0, 1};
+      const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
+                    sy2 = Sc(int32_t(y2), s), spx = Sc(int32_t(px), s), spy = Sc(int32_t(py), s);
+      RenderBox box{sx1, sy1, sx2, sy2, 0, 1};
       list->copyTextureRegion(RenderTextureCopyLocation::Subresource(dst.texture.get()),
-                              RenderTextureCopyLocation::Subresource(src->texture.get()), px, py, 0, &box);
+                              RenderTextureCopyLocation::Subresource(src->texture.get()), uint32_t(std::max(0, spx)),
+                              uint32_t(std::max(0, spy)), 0, &box);
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
     if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
@@ -7628,14 +7836,23 @@ void Backend::FrameComplete(uint32_t slot) {
   // Views and framebuffers reference their textures: release them first.
   p.dead_framebuffers.clear();
   p.dead_views.clear();
-  p.dead_textures.clear();
-  p.dead_buffers.clear();
+  {
+    auto drain = [](auto& grave, auto& dead) {
+      for (auto& r : dead) grave.push_back(std::move(r));
+      dead.clear();
+      const size_t n = std::min(grave.size(), std::max<size_t>(48, grave.size() / 256));
+      for (size_t i = 0; i < n; i++) grave.pop_front();
+    };
+    drain(impl_->texture_graveyard, p.dead_textures);
+    drain(impl_->buffer_graveyard, p.dead_buffers);
+  }
   // Resolves the CPU may read (--gtav_native=on): into guest memory now that the GPU wrote them.
   if (!p.writebacks.empty()) {
     auto* mem = REX_KERNEL_MEMORY();
     const uint8_t* data = static_cast<const uint8_t*>(p.writeback_buffer->map());
     for (const auto& w : p.writebacks)
       if (uint8_t* guest = mem->TranslatePhysical(w.address)) {
+        uint64_t touched = w.size;
         if (w.r8_tiled) {
           static const auto offsets = [] {
             std::array<uint32_t, 128 * 128> result{};
@@ -7663,10 +7880,36 @@ void Backend::FrameComplete(uint32_t slot) {
           std::array<uint8_t, 128 * 128> tiled{};
           for (size_t i = 0; i < offsets.size(); ++i) tiled[offsets[i]] = data[w.offset + i];
           std::memcpy(guest, tiled.data(), tiled.size());
+        } else if (w.linear && w.width && w.height && w.pitch >= w.width) {
+          // CSResolveToMemory leaves texels outside (width, height) untouched in the reused readback
+          // buffer; copy only valid rows/columns so stale bytes cannot clobber adjacent guest memory.
+          const uint64_t row_bytes = uint64_t(w.width) << w.bpp_log2;
+          const uint64_t stride = uint64_t(w.pitch) << w.bpp_log2;
+          for (uint32_t y = 0; y < w.height; ++y) {
+            const uint64_t off = uint64_t(y) * stride;
+            if (off + row_bytes > w.size) break;
+            std::memcpy(guest + off, data + w.offset + off, size_t(row_bytes));
+          }
+          touched = std::min(uint64_t(w.height - 1) * stride + row_bytes, w.size);
+        } else if (w.width == 1 && w.height == 1 && w.bpp_log2 <= 4 && (1ull << w.bpp_log2) <= w.size) {
+          // Tiled 1x1 resolves (e.g. exposure luminance, ocean offset) only write texel (0,0) at
+          // byte offset 0; copying the full 32x32 padded tile would overwrite adjacent guest data
+          // with stale bytes from the reused readback buffer.
+          touched = 1ull << w.bpp_log2;
+          std::memcpy(guest, data + w.offset, size_t(touched));
         } else {
           std::memcpy(guest, data + w.offset, w.size);
         }
-        write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        if (touched) write_watch::Touch(w.address, touched);
+        if (REXCVAR_GET(gtav_native_restamp_writebacks)) {
+          auto st = impl_->resolve_stamps.find(w.address);
+          if (st != impl_->resolve_stamps.end() && st->second.pending_copies) {
+            st->second.size = uint32_t(std::min<uint64_t>(st->second.size, touched ? touched : w.size));
+            st->second.hash = Impl::SampleGuest(w.address, st->second.size);
+            st->second.checked_frame = impl_->frame;
+            st->second.written_back = --st->second.pending_copies > 0;
+          }
+        }
       }
     p.writeback_buffer->unmap();
     p.writebacks.clear();

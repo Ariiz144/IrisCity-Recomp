@@ -65,6 +65,7 @@ set(GTAV_SOURCES
     src/cutscene_audio_fix.cpp
     src/crash_guards.cpp
     src/script_timer_fix.cpp
+    src/radar_zoom_fix.cpp
     src/pc_controls.cpp
     src/bug_report.cpp
     src/frame_limit.cpp
@@ -208,12 +209,15 @@ endif()
 # instruction), BMI2 and AVX2. GTAV_X86_64_V3=OFF builds for any x86-64 with SSE4.1.
 if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     option(GTAV_X86_64_V3 "Build the game code for x86-64-v3 CPUs (MOVBE, BMI2, AVX2)" ON)
+    option(GTAV_NATIVE_MARCH "Build Linux target for host CPU microarchitecture (-march=native)" OFF)
     foreach(_gtav_target gtav gtav_recomp)
         if(NOT TARGET ${_gtav_target})
             continue()
         endif()
         target_compile_options(${_gtav_target} PRIVATE -mcmodel=small)
-        if(GTAV_X86_64_V3)
+        if(GTAV_NATIVE_MARCH)
+            target_compile_options(${_gtav_target} PRIVATE -march=native -mtune=native)
+        elseif(GTAV_X86_64_V3)
             target_compile_options(${_gtav_target} PRIVATE -march=x86-64-v3)
         endif()
     endforeach()
@@ -398,6 +402,12 @@ add_custom_command(
             -T ps_6_0 -E PSDepthPack -spirv -fspv-target-env=vulkan1.1 -Vn g_native_depth_pack_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_depth_pack_ps.h ${GTAV_BLIT_HLSL}
     COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSDepthMsaa -spirv -fspv-target-env=vulkan1.1 -Vn g_native_depth_msaa_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_depth_msaa_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSDepthPackMsaa -spirv -fspv-target-env=vulkan1.1 -Vn g_native_depth_pack_msaa_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_depth_pack_msaa_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
             -T gs_6_0 -E main -spirv -fspv-target-env=vulkan1.1 -Vn g_native_rectlist_gs
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_rectlist_gs.h ${GTAV_RECTLIST_HLSL}
     COMMAND ${GTAV_DXC}
@@ -409,6 +419,9 @@ add_custom_command(
     COMMAND ${GTAV_DXC}
             -T ps_6_0 -E PSAlpha -spirv -fspv-target-env=vulkan1.1 -Vn g_native_alpha_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_alpha_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSFsr -spirv -fspv-target-env=vulkan1.1 -Vn g_native_fsr_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_fsr_ps.h ${GTAV_BLIT_HLSL}
     COMMAND ${GTAV_DXC}
             -T vs_6_0 -E VSMenu -HV 2021 -spirv -Vn g_native_menu_vs
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_menu_vs.h ${GTAV_MENU_HLSL}
@@ -422,11 +435,14 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_digits_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_diag_flat_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_alpha_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_fsr_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_resolve_memory_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_rectlist_gs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_resolve_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_pack_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_msaa_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_pack_msaa_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_blit_vs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_blit_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_vs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
