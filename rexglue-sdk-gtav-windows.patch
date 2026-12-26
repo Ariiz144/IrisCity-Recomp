@@ -1,0 +1,958 @@
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 96d362b..0cb73ed 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -366,6 +366,17 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   bool IssueCopy_ReadbackResolvePath();
++  // gtav native-renderer comparison dumps (see the cvars in command_processor.cpp).
++  bool EmuDumpActive();
++  void DumpResolveForComparison(uint32_t address, uint32_t length, const uint8_t* data);
++  void DumpDrawConstantsForComparison(uint32_t prim, uint32_t count);
++  uint64_t emu_dump_target_ = 0, emu_dump_frame_ = 0;
++  uint32_t emu_dump_sequence_ = 0;
++  // Draw constants of the frame being dumped, written to its draws.bin once the frame is over
++  // (one file open per draw on a slow disk made every dumped frame take minutes).
++  void FlushDrawConstantsForComparison();
++  std::vector<uint8_t> emu_draw_constants_;
++  uint64_t emu_draw_constants_frame_ = 0;
+   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
+ 
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 696ff48..d087448 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -426,6 +426,12 @@ class VulkanCommandProcessor : public CommandProcessor {
+ 
+   void ClearTransientDescriptorPools();
+   bool IssueCopy_ReadbackResolvePath();
++  void DumpResolveForComparison(uint32_t address, uint32_t length, const uint8_t* data);
++  void DumpDrawConstantsForComparison(uint32_t prim, uint32_t count);
++  uint32_t emu_dump_sequence_ = 0;
++  uint64_t emu_dump_frame_ = 0;
++  uint64_t emu_dump_target_ = 0;
++  bool EmuDumpActive();
+   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
+ 
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 1cb3faa..a68b9cc 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include <rex/input/device_assignment.h>
+@@ -65,6 +66,8 @@ class InputSystem : public system::IInputSystem {
+   // does not renumber pad two.
+   std::vector<DeviceInfo> devices_;
+   std::vector<InputDriver*> device_owners_;
++  // Serializes the public X* entry points (several guest threads poll input at once).
++  std::recursive_mutex mutex_;
+ };
+ 
+ /// Create a default InputSystem with SDL + NOP drivers.
+diff --git a/include/rex/system/xobject.h b/include/rex/system/xobject.h
+index 0a43f07..a9bf21f 100644
+--- a/include/rex/system/xobject.h
++++ b/include/rex/system/xobject.h
+@@ -189,6 +189,8 @@ class XObject {
+ 
+   void SetAttributes(uint32_t obj_attributes_ptr);
+ 
++  void ReportLongWait();
++  void TraceHandleOp(const char* op);
+   X_STATUS Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
+                 uint64_t* opt_timeout);
+   static X_STATUS SignalAndWait(XObject* signal_object, XObject* wait_object, uint32_t wait_reason,
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..02d1607 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -11,7 +11,13 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
++#include <condition_variable>
+ #include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
+ 
+ #include <rex/assert.h>
+ #include <rex/audio/conversion.h>
+@@ -25,6 +31,8 @@
+ #include <SDL3/SDL.h>
+ 
+ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++REXCVAR_DEFINE_STRING(audio_dump_raw, "", "Audio",
++                      "Append the device mix (float32, interleaved, device rate/channels) to this file, also when muted");
+ 
+ namespace rex::audio::sdl {
+ 
+@@ -158,6 +166,50 @@ void SDLAudioDriver::Shutdown() {
+   }
+ }
+ 
++namespace {
++// --audio_dump_raw: the callback only appends to memory; a writer thread does the file I/O
++// (fwrite on a busy disk inside the callback stalled the device to ~0.4x real time).
++class RawDump {
++ public:
++  static RawDump* Get() {
++    static RawDump* dump = [] {
++      const std::string path = REXCVAR_GET(audio_dump_raw);
++      return path.empty() ? nullptr : new RawDump(path);
++    }();
++    return dump;
++  }
++  void Append(const void* data, size_t len) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto p = static_cast<const uint8_t*>(data);
++    pending_.insert(pending_.end(), p, p + len);
++    cv_.notify_one();
++  }
++
++ private:
++  explicit RawDump(const std::string& path) : file_(std::fopen(path.c_str(), "wb")) {
++    std::thread([this] {
++      std::vector<uint8_t> out;
++      for (;;) {
++        {
++          std::unique_lock<std::mutex> lock(mutex_);
++          cv_.wait(lock, [this] { return pending_.size() >= (64u << 10); });
++          out.swap(pending_);
++        }
++        if (file_) {
++          std::fwrite(out.data(), 1, out.size(), file_);
++          std::fflush(file_);
++        }
++        out.clear();
++      }
++    }).detach();
++  }
++  FILE* file_;
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  std::vector<uint8_t> pending_;
++};
++}  // namespace
++
+ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                                  [[maybe_unused]] int total_amount) {
+   SCOPE_profile_cpu_f("apu");
+@@ -178,15 +230,26 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   const StereoFold fold = GetStereoFold();
+   const SurroundMix mix = GetSurroundMix();
+   const float gain = GetOutputGain();
++  // gtav: audio health, once per ~10 s of output: silence fills mean the guest delivered late
++  // (dropouts), a deep queue means it delivered in bursts (latency).
++  static uint32_t stat_frames = 0, stat_silence = 0, stat_max_queued = 0;
+   while (additional_amount > 0) {
+     static uint32_t sdl_callback_count = 0;
+     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
++    stat_max_queued = std::max(stat_max_queued, uint32_t(driver->frames_queued_.size()));
++    if (++stat_frames >= 1875) {  // 256-sample frames at 48 kHz
++      REXAPU_INFO("audio: {} of {} frames were silence (guest late), max {} queued", stat_silence, stat_frames,
++                  stat_max_queued);
++      stat_frames = stat_silence = stat_max_queued = 0;
++    }
+     if (driver->frames_queued_.empty()) {
++      stat_silence++;
+       if (sdl_callback_count < 10) {
+         REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
+         sdl_callback_count++;
+       }
+       std::memset(data, 0, len);
++      if (RawDump* dump = RawDump::Get()) dump->Append(data, size_t(len));
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+         break;
+@@ -195,9 +258,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     } else {
+       auto buffer = driver->frames_queued_.front();
+       driver->frames_queued_.pop();
+-      if (REXCVAR_GET(audio_mute)) {
+-        std::memset(data, 0, len);
+-      } else {
++      {
+         switch (driver->sdl_device_channels_) {
+           case 2:
+             conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
+@@ -211,6 +272,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+             assert_unhandled_case(driver->sdl_device_channels_);
+             break;
+         }
++        if (RawDump* dump = RawDump::Get()) dump->Append(data, size_t(len));
++        if (REXCVAR_GET(audio_mute)) std::memset(data, 0, len);
+       }
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 11b83be..745254f 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -9,12 +9,14 @@
+ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+ */
+ 
++#include <mutex>
+ #include <algorithm>
+ #include <cstring>
+ 
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
+ #include <rex/audio/xma/helpers.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+ #include <rex/memory/ring_buffer.h>
+@@ -36,10 +38,30 @@ extern "C" {
+ // Credits for most of this code goes to:
+ // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
+ 
++// Loud audio burst hunt (gtav): xma_trace logs each context's decoded frames that are near full
++// scale or jump 20 dB over that context's previous frame, plus every "starved on input" reset;
++// xma_starved_reset=false turns that reset off for an A/B run.
++REXCVAR_DEFINE_BOOL(xma_trace, false, "Audio", "Log loud decoded XMA frames and starved-input resets");
++REXCVAR_DEFINE_STRING(xma_dump_raw, "", "Audio", "Write every decoded XMA frame (with context and rate) to this file");
++REXCVAR_DEFINE_BOOL(xma_starved_reset, true, "Audio",
++                    "Reset output write_offset to read_offset when a context runs out of input");
++
+ namespace rex::audio {
+ 
+ using stream::BitStream;
+ 
++namespace {
++// Peak |sample| of a converted frame (big-endian int16).
++uint32_t FramePeak(const uint8_t* frame, size_t bytes) {
++  uint32_t peak = 0;
++  for (size_t i = 0; i + 1 < bytes; i += 2) {
++    int32_t v = int16_t(uint16_t(frame[i]) << 8 | frame[i + 1]);
++    peak = std::max<uint32_t>(peak, uint32_t(v < 0 ? -v : v));
++  }
++  return peak;
++}
++}  // namespace
++
+ const uint32_t XmaContext::kBitsPerPacketHeader;
+ const uint32_t XmaContext::kOutputMaxSizeBytes;
+ 
+@@ -117,6 +139,9 @@ bool XmaContext::Work() {
+     }
+     Consume(&output_rb, &data);
+     data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
++    if (output_rb.empty()) {
++      data.output_buffer_valid = 0;
++    }
+     StoreContextMerged(data, initial_data, context_ptr);
+     return true;
+   }
+@@ -133,17 +158,42 @@ bool XmaContext::Work() {
+   }
+ 
+   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
++    const uint32_t pre_decode_offset = data.input_buffer_read_offset;
++    const uint8_t pre_remaining_subframes = current_frame_remaining_subframes_;
++
+     Decode(&data);
+     Consume(&output_rb, &data);
+ 
+-    if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
++    // Don't abandon a partially consumed frame (xenia-canary fix). Consume() hands over at most
++    // subframe_decode_count blocks per pass, so the pass that exhausts the input usually leaves
++    // the rest of the last frame undelivered; nothing would kick the context again to deliver it
++    // and the game's stream never finishes (GTA V cutscene audio hang).
++    if ((!data.IsAnyInputBufferValid() || data.error_status == 4) &&
++        current_frame_remaining_subframes_ == 0) {
++      break;
++    }
++
++    // No progress: Decode didn't advance and no frame is pending.
++    if (pre_remaining_subframes == 0 && data.input_buffer_read_offset == pre_decode_offset &&
++        current_frame_remaining_subframes_ == 0) {
+       break;
+     }
+   }
+ 
+-  data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
++  if (initial_data.IsAnyInputBufferValid()) {
++    data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
++  } else if (REXCVAR_GET(xma_starved_reset) &&
++             data.output_buffer_write_offset != data.output_buffer_read_offset) {
++    // Starved on input: games use write_offset == read_offset as a stall detector.
++    if (REXCVAR_GET(xma_trace))
++      REXLOG_INFO("xma: ctx {} starved on input, write offset {} -> read offset {}", id_,
++                  uint32_t(data.output_buffer_write_offset), uint32_t(data.output_buffer_read_offset));
++    data.output_buffer_write_offset = data.output_buffer_read_offset;
++    data.output_buffer_valid = 0;
++  }
+ 
+-  if (output_rb.empty()) {
++  // Output buffer full.
++  if (remaining_subframe_blocks_in_output_buffer_ == 0 && output_rb.empty()) {
+     data.output_buffer_valid = 0;
+   }
+ 
+@@ -670,6 +720,31 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
+   if (decoded) {
+     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                  decoded_frame_.data());
++    // --xma_dump_raw=PATH: every decoded frame as {u32 context, u32 sample rate, u32 channels,
++    // u32 samples per channel} + the big-endian int16 PCM the guest reads, to tell decoder
++    // artifacts from the game mixer's.
++    if (const std::string& path = REXCVAR_GET(xma_dump_raw); !path.empty()) {
++      static std::mutex dump_mutex;
++      static FILE* dump = nullptr;
++      std::lock_guard lock(dump_mutex);
++      if (!dump) dump = std::fopen(path.c_str(), "wb");
++      if (dump) {
++        uint32_t header[4] = {id_, uint32_t(av_context_->sample_rate), 1u + uint32_t(data->is_stereo),
++                              uint32_t(kSamplesPerFrame)};
++        std::fwrite(header, sizeof(header), 1, dump);
++        std::fwrite(decoded_frame_.data(), 1, kBytesPerFrameChannel << data->is_stereo, dump);
++      }
++    }
++    if (REXCVAR_GET(xma_trace)) {
++      static uint32_t last_peak[512];
++      uint32_t& last = last_peak[id_ & 511];
++      const uint32_t peak = FramePeak(decoded_frame_.data(), kBytesPerFrameChannel << data->is_stereo);
++      if (peak >= 29000 || (peak >= 3000 && peak > last * 10))
++        REXLOG_INFO("xma: ctx {} loud frame peak {} (previous {}), stereo {}, input offset {}, out w/r {}/{}",
++                    id_, peak, last, uint32_t(data->is_stereo), uint32_t(data->input_buffer_read_offset),
++                    uint32_t(data->output_buffer_write_offset), uint32_t(data->output_buffer_read_offset));
++      last = peak;
++    }
+ 
+     // Realign the decoder's output onto the bitstream's sample numbering: the
+     // samples of the frame just decoded run from kDecoderStartPadding into this
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index cbdd7f7..e06fd99 100644
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -113,15 +113,29 @@ bool build_vnmsubfp(BuilderContext& ctx) {
+   return true;
+ }
+ 
++// AltiVec vmaxfp/vminfp return a QNaN when either operand is a NaN; SSE maxps/minps return the
++// second operand instead, so a clamp like max(min(x, 1), 0) turned NaN into 1.0 (GTA V: audio
++// gains/filters that are NaN on the console played at full level). Select a NaN (a + b) there.
++static void emit_vec_fp_minmax_nan(BuilderContext& ctx, const char* simd_op) {
++  auto vD = ctx.v(ctx.insn.operands[0]);
++  auto vA = ctx.v(ctx.insn.operands[1]);
++  auto vB = ctx.v(ctx.insn.operands[2]);
++  ctx.println("\t{{ simde__m128 a_ = simde_mm_load_ps({}.f32), b_ = simde_mm_load_ps({}.f32);", vA, vB);
++  ctx.println("\t  simde__m128 n_ = simde_mm_cmpunord_ps(a_, b_);");
++  ctx.println("\t  simde_mm_store_ps({}.f32, simde_mm_or_ps(simde_mm_andnot_ps(n_, simde_mm_{}_ps(a_, b_)), "
++              "simde_mm_and_ps(n_, simde_mm_add_ps(a_, b_)))); }}",
++              vD, simd_op);
++}
++
+ bool build_vmaxfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("max");
++  emit_vec_fp_minmax_nan(ctx, "max");
+   return true;
+ }
+ 
+ bool build_vminfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+-  ctx.emit_vec_fp_binary("min");
++  emit_vec_fp_minmax_nan(ctx, "min");
+   return true;
+ }
+ 
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 19874a5..1c2dada 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstdarg>
+ #include <cstring>
++#include <filesystem>
+ #include <sstream>
+ #include <utility>
+ 
+@@ -32,6 +33,19 @@
+ #include <rex/ui/d3d12/d3d12_presenter.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+ 
++// A title-side renderer draws the frames: the command processor still executes the PM4 stream
++// (registers, fences, interrupts, swaps) but issues no host draws, resolves or presents, and
++// occlusion queries take the base class's fake-sample path. (Same flag as the Vulkan backend;
++// the two backends are never compiled into one plugin here.)
++// gtav native-renderer bring-up (same as the Vulkan backend): every resolve of the chosen frame is
++// written to logs/emu_dump/frame_N/<seq>_<address>.bin (needs d3d12_readback_resolve=full) plus the
++// draw constants of emu_draw_dump_window frames. -1 = the next frame (set by the game on F9).
++REXCVAR_DEFINE_INT32(emu_resolve_dump_frame, 0, "GPU",
++                     "Dump every resolve of this frame to logs/emu_dump (-1 = next frame)");
++REXCVAR_DEFINE_INT32(emu_draw_dump_window, 1, "GPU",
++                     "Number of frames (from emu_resolve_dump_frame) whose draw constants are dumped");
++REXCVAR_DEFINE_BOOL(gpu_skip_rendering, false, "GPU",
++                    "Execute PM4 without rendering (a title-side renderer draws the frames)");
+ REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+@@ -47,6 +61,18 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
+                     "Submit command list when PM4 primary buffer ends")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++// gtav native renderer: with gpu_skip_rendering the title's renderer replays frames some time
++// after this command processor executed them, yet fences written after a swap tell the game the
++// GPU is done with that frame's memory (it then streams new textures and vertex data into it).
++// When the title executable exports rex_skip_rendering_swap, this plugin calls it on the command
++// processor thread at every swap (0-based, in PM4 order); it blocks until the title's renderer
++// has read the frame's guest memory.
++using SkipRenderingSwapHook = void (*)(uint64_t swap_index);
++static SkipRenderingSwapHook ResolveSkipRenderingSwapHook() {
++  return reinterpret_cast<SkipRenderingSwapHook>(
++      GetProcAddress(GetModuleHandleW(nullptr), "rex_skip_rendering_swap"));
++}
++
+ namespace rex::graphics::d3d12 {
+ 
+ // Generated with `xb buildshaders`.
+@@ -152,7 +178,8 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
+ 
+ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                uint32_t packet, uint32_t count) {
+-  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
++  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
++      REXCVAR_GET(gpu_skip_rendering)) {
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+ 
+@@ -1897,7 +1924,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+-  if (!graphics_system_)
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    static uint64_t skip_swaps = 0;
++    static const SkipRenderingSwapHook hook = ResolveSkipRenderingSwapHook();
++    if (hook) hook(skip_swaps);
++    skip_swaps++;
++  }
++  if (!graphics_system_ || REXCVAR_GET(gpu_skip_rendering))
+     return;
+   ui::Presenter* presenter = graphics_system_->presenter();
+   if (!presenter) {
+@@ -2275,6 +2308,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    return true;
++  }
++  DumpDrawConstantsForComparison(uint32_t(primitive_type), index_count);
+   ID3D12Device* device = GetD3D12Provider().GetDevice();
+   const RegisterFile& regs = *register_file_;
+ 
+@@ -2870,10 +2907,72 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
+   return true;
+ }
+ 
++bool D3D12CommandProcessor::EmuDumpActive() {
++  int32_t frame = REXCVAR_GET(emu_resolve_dump_frame);
++  if (frame < 0) {
++    REXCVAR_SET(emu_resolve_dump_frame, 0);
++    emu_dump_target_ = frame_current_ + 1;
++  } else if (frame > 0) {
++    emu_dump_target_ = uint64_t(frame);
++  }
++  uint64_t window = uint64_t(std::max(1, REXCVAR_GET(emu_draw_dump_window)));
++  return emu_dump_target_ && frame_current_ >= emu_dump_target_ && frame_current_ < emu_dump_target_ + window;
++}
++
++void D3D12CommandProcessor::DumpResolveForComparison(uint32_t address, uint32_t length,
++                                                     const uint8_t* data) {
++  if (!EmuDumpActive()) return;
++  if (emu_dump_frame_ != frame_current_) {
++    emu_dump_frame_ = frame_current_;
++    emu_dump_sequence_ = 0;
++  }
++  std::filesystem::path dir = std::filesystem::path("logs/emu_dump") / fmt::format("frame_{}", frame_current_);
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  auto path = dir / fmt::format("{:03}_{:08X}.bin", emu_dump_sequence_++, address);
++  if (FILE* f = std::fopen(path.string().c_str(), "wb")) {
++    std::fwrite(data, 1, length, f);
++    std::fclose(f);
++  }
++}
++
++void D3D12CommandProcessor::FlushDrawConstantsForComparison() {
++  if (emu_draw_constants_.empty()) return;
++  std::filesystem::path dir =
++      std::filesystem::path("logs/emu_dump") / fmt::format("frame_{}", emu_draw_constants_frame_);
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  if (FILE* f = std::fopen((dir / "draws.bin").string().c_str(), "ab")) {
++    std::fwrite(emu_draw_constants_.data(), 1, emu_draw_constants_.size(), f);
++    std::fclose(f);
++  }
++  emu_draw_constants_.clear();
++}
++
++void D3D12CommandProcessor::DumpDrawConstantsForComparison(uint32_t prim, uint32_t count) {
++  bool active = EmuDumpActive();
++  if (!emu_draw_constants_.empty() && (!active || emu_draw_constants_frame_ != frame_current_))
++    FlushDrawConstantsForComparison();
++  if (!active) return;
++  emu_draw_constants_frame_ = frame_current_;
++  auto* ps = active_pixel_shader();
++  uint64_t hash = ps ? ps->ucode_data_hash() : 0;
++  uint32_t header[4] = {prim, count, uint32_t(hash), uint32_t(hash >> 32)};
++  auto append = [&](const void* p, size_t n) {
++    auto* b = static_cast<const uint8_t*>(p);
++    emu_draw_constants_.insert(emu_draw_constants_.end(), b, b + n);
++  };
++  append(header, sizeof(header));
++  append(&register_file_->values[XE_GPU_REG_SHADER_CONSTANT_000_X], 4 * 2048);
++}
++
+ bool D3D12CommandProcessor::IssueCopy() {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    return true;
++  }
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+@@ -3095,6 +3194,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
++      DumpResolveForComparison(written_address, written_length, destination);
+     }
+   }
+ 
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 001f36b..48c679c 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <filesystem>
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
+@@ -21,6 +22,10 @@
+ #include <utility>
+ #include <vector>
+ 
++#ifndef _WIN32
++#include <dlfcn.h>
++#endif
++
+ #include <SPIRV/GlslangToSpv.h>
+ #include <glslang/Public/ShaderLang.h>
+ #include <rex/assert.h>
+@@ -47,6 +52,30 @@
+ #include <rex/ui/vulkan/util.h>
+ 
+ // Legacy backend compatibility aliases for shared readback controls.
++REXCVAR_DEFINE_INT32(emu_resolve_dump_frame, 0, "GPU/Vulkan",
++                     "Write every resolve of this frame to logs/emu_dump (needs readback_resolve=full)");
++REXCVAR_DEFINE_INT32(emu_draw_dump_window, 1, "GPU/Vulkan",
++                     "Number of frames (from emu_resolve_dump_frame) whose draw constants are dumped");
++// A title-side renderer draws the frames: the command processor still executes the PM4 stream
++// (registers, fences, interrupts, swaps) but issues no host draws, resolves or presents.
++REXCVAR_DEFINE_BOOL(gpu_skip_rendering, false, "GPU/Vulkan",
++                    "Execute PM4 without rendering (a title-side renderer draws the frames)");
++// gtav native renderer: with gpu_skip_rendering the title's renderer replays frames some time
++// after this command processor executed them, yet fences written after a swap tell the game the
++// GPU is done with that frame's memory (it then streams new textures and vertex data into it).
++// When the title executable exports rex_skip_rendering_swap, this plugin calls it on the command
++// processor thread at every swap (0-based, in PM4 order); it blocks until the title's renderer
++// has read the frame's guest memory. (Same hook as the D3D12 backend.)
++using SkipRenderingSwapHook = void (*)(uint64_t swap_index);
++static SkipRenderingSwapHook ResolveSkipRenderingSwapHook() {
++#ifdef _WIN32
++  return reinterpret_cast<SkipRenderingSwapHook>(
++      GetProcAddress(GetModuleHandleW(nullptr), "rex_skip_rendering_swap"));
++#else
++  return reinterpret_cast<SkipRenderingSwapHook>(dlsym(RTLD_DEFAULT, "rex_skip_rendering_swap"));
++#endif
++}
++
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+                     "Read render-to-texture results on the CPU")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -2275,7 +2304,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+-  if (!graphics_system_)
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    static uint64_t skip_swaps = 0;
++    static const SkipRenderingSwapHook hook = ResolveSkipRenderingSwapHook();
++    if (hook) hook(skip_swaps);
++    skip_swaps++;
++  }
++  if (!graphics_system_ || REXCVAR_GET(gpu_skip_rendering))
+     return;
+   ui::Presenter* presenter = graphics_system_->presenter();
+   if (!presenter) {
+@@ -3594,8 +3629,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    return true;
++  }
+   const RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
++  DumpDrawConstantsForComparison(uint32_t(prim_type), index_count);
+   auto draw_fail = [&](const char* stage) {
+     auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+     REXGPU_ERROR(
+@@ -4385,6 +4424,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
++  if (REXCVAR_GET(gpu_skip_rendering)) {
++    return true;
++  }
+ 
+   if (!BeginSubmission(true)) {
+     return false;
+@@ -4400,6 +4442,64 @@ bool VulkanCommandProcessor::IssueCopy() {
+   return IssueCopy_ReadbackResolvePath();
+ }
+ 
++// emu_resolve_dump_frame: N = dump frames N..N+window-1; -1 (set by the game on F9) = from the next
++// frame on (same as the D3D12 backend).
++bool VulkanCommandProcessor::EmuDumpActive() {
++  int32_t frame = REXCVAR_GET(emu_resolve_dump_frame);
++  if (frame < 0) {
++    REXCVAR_SET(emu_resolve_dump_frame, 0);
++    emu_dump_target_ = frame_current_ + 1;
++  } else if (frame > 0) {
++    emu_dump_target_ = uint64_t(frame);
++  }
++  uint64_t window = uint64_t(std::max(1, REXCVAR_GET(emu_draw_dump_window)));
++  return emu_dump_target_ && frame_current_ >= emu_dump_target_ && frame_current_ < emu_dump_target_ + window;
++}
++
++// gtav native-renderer bring-up: with --emu_resolve_dump_frame=N (and readback_resolve=full),
++// every resolve of frame N is written to logs/emu_dump/frame_N/<seq>_<address>.bin in order, the
++// ground truth the native renderer's frame dump is compared against.
++void VulkanCommandProcessor::DumpResolveForComparison(uint32_t address, uint32_t length,
++                                                      const uint8_t* data) {
++  if (!EmuDumpActive()) return;
++  if (emu_dump_frame_ != frame_current_) {
++    emu_dump_frame_ = frame_current_;
++    emu_dump_sequence_ = 0;
++  }
++  const char* home = std::getenv("HOME");
++  std::filesystem::path dir = std::filesystem::path(home ? home : ".") / "gtav-linux/logs/emu_dump" /
++                              fmt::format("frame_{}", frame_current_);
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  auto path = dir / fmt::format("{:03}_{:08X}.bin", emu_dump_sequence_++, address);
++  if (FILE* f = std::fopen(path.c_str(), "wb")) {
++    std::fwrite(data, 1, length, f);
++    std::fclose(f);
++  }
++}
++
++// Same frame as above: every draw's primitive type, index count and the 512 ALU float constants
++// (host-endian), appended to logs/emu_dump/frame_N/draws.bin as
++// {u32 prim, u32 count, u64 pixel shader ucode hash, u32[2048]}.
++void VulkanCommandProcessor::DumpDrawConstantsForComparison(uint32_t prim, uint32_t count) {
++  // Draw constants are dumped for emu_draw_dump_window frames starting at emu_resolve_dump_frame
++  // (frame numbers here and in the game differ by a run-dependent offset; the comparison tool
++  // picks the matching frame by content).
++  if (!EmuDumpActive()) return;
++  const char* home = std::getenv("HOME");
++  std::filesystem::path dir = std::filesystem::path(home ? home : ".") / "gtav-linux/logs/emu_dump" /
++                              fmt::format("frame_{}", frame_current_);
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  if (FILE* f = std::fopen((dir / "draws.bin").c_str(), "ab")) {
++    uint64_t ps = active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0;
++    uint32_t header[4] = {prim, count, uint32_t(ps), uint32_t(ps >> 32)};
++    std::fwrite(header, 4, 4, f);
++    std::fwrite(&register_file_->values[XE_GPU_REG_SHADER_CONSTANT_000_X], 4, 2048, f);
++    std::fclose(f);
++  }
++}
++
+ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+@@ -4682,6 +4782,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+       std::memcpy(destination, readback.mapped_data[read_index], written_length);
++      DumpResolveForComparison(written_address, written_length, destination);
+     }
+   }
+ 
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 0298f06..b3355e9 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -3734,6 +3734,14 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
+         }
+       }
+     }
++    // For stencil bit output from a depth source, the depth texture isn't
++    // loaded, so nothing above packs anything - use the stencil directly for the
++    // discard check. Otherwise no sample is discarded and every bit is written
++    // (stencil becomes 0xFF wherever the fallback for missing
++    // VK_EXT_shader_stencil_export is used, e.g. on Nvidia).
++    if (packed == spv::NoResult && mode.output == TransferOutput::kStencilBit) {
++      packed = source_stencil[0];
++    }
+     switch (mode.output) {
+       case TransferOutput::kColor: {
+         // Unless a special path was taken, unpack the raw 32bpp value into the
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 813bb1c..c366ef7 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <mutex>
+ #include <cmath>
+ 
+ #include <rex/dbg.h>
+@@ -187,6 +188,7 @@ const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
+ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+                                       X_INPUT_CAPABILITIES* out_caps) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!out_caps || !assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -214,6 +216,7 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+ 
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -253,6 +256,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+ 
+ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -295,6 +299,7 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+                                    X_INPUT_KEYSTROKE* out_keystroke) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+diff --git a/src/kernel/xam/xam_info.cpp b/src/kernel/xam/xam_info.cpp
+index 1fda053..fe2e5e3 100644
+--- a/src/kernel/xam/xam_info.cpp
++++ b/src/kernel/xam/xam_info.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/system/xenumerator.h>
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtypes.h>
++#include <rex/kernel/xboxkrnl/threading.h>
+ 
+ #if REX_PLATFORM_WIN32
+ #include <windows.h>
+@@ -322,10 +323,15 @@ u32 XamLoaderGetDvdTrayState_entry(mapped_u32 out_state) {
+   return X_STATUS_SUCCESS;
+ }
+ 
+-u32 XamSwapDisc_entry(u32 disc_number) {
+-  // Stub for multi-disc games. Single-disc games (like Blue Dragon's reblue test)
+-  // don't need this, but the game may look it up dynamically via XexGetProcedureAddress.
+-  REXKRNL_DEBUG("XamSwapDisc({}) - stub, returning success", (uint32_t)disc_number);
++u32 XamSwapDisc_entry(u32 disc_number, ppc_ptr_t<X_KEVENT> completion_event,
++                      mapped_void error_string) {
++  // Multi-disc games wait on completion_event after asking for the next disc. The
++  // host mounts the requested disc's files as game: up front, so report the swap
++  // as done immediately.
++  REXKRNL_DEBUG("XamSwapDisc({}) - completing immediately", (uint32_t)disc_number);
++  if (completion_event) {
++    xboxkrnl::xeKeSetEvent(completion_event, 1, 0);
++  }
+   return X_STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index bd6c797..57d3f44 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -156,8 +156,10 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
+     }
+ 
+     XCONTENT_AGGREGATE_DATA content_data;
+-    if (XSUCCEEDED(ReadContentHeaderFile(rex::path_to_utf8(file_info.name), xuid, title_id,
+-                                         content_type, content_data))) {
++    // ReadContentHeaderFile returns Win32 codes; XSUCCEEDED treats X_ERROR_FILE_NOT_FOUND (2) as
++    // success, which left content_data uninitialized for packages without a header file.
++    if (ReadContentHeaderFile(rex::path_to_utf8(file_info.name), xuid, title_id, content_type,
++                              content_data) == X_ERROR_SUCCESS) {
+       result.emplace_back(std::move(content_data));
+     } else {
+       content_data.device_id = device_id;
+diff --git a/src/system/xevent.cpp b/src/system/xevent.cpp
+index c24fbd1..0663781 100644
+--- a/src/system/xevent.cpp
++++ b/src/system/xevent.cpp
+@@ -74,11 +74,13 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
+ }
+ 
+ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
++  TraceHandleOp("set");
+   event_->Set();
+   return 1;
+ }
+ 
+ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
++  TraceHandleOp("pulse");
+   event_->Pulse();
+   return 1;
+ }
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index d358f39..145de50 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -10,8 +10,15 @@
+  */
+ 
+ #include <vector>
++#include <rex/cvar.h>
++#include <atomic>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ #include <rex/chrono/clock.h>
++#include <rex/memory/utils.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
+@@ -200,6 +207,61 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
+   }
+ }
+ 
++REXCVAR_DEFINE_STRING(trace_handles, "", "Kernel",
++                      "Log waits/signals on a guest handle range, e.g. F8000910-F8000924 (debugging)");
++
++void XObject::TraceHandleOp(const char* op) {
++  static uint32_t lo = 0, hi = 0;
++  static std::atomic<int> budget{-1};
++  if (budget.load() < 0) {
++    auto spec = REXCVAR_GET(trace_handles);
++    auto dash = spec.find('-');
++    if (dash != std::string::npos) {
++      lo = uint32_t(std::stoul(spec.substr(0, dash), nullptr, 16));
++      hi = uint32_t(std::stoul(spec.substr(dash + 1), nullptr, 16));
++    }
++    budget = 5000;
++  }
++  uint32_t h = handle();
++  if (!lo || h < lo || h > hi || budget.fetch_sub(1) <= 0) return;
++  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
++  uint32_t lr = thread && thread->thread_state() ? uint32_t(thread->thread_state()->context()->lr) : 0;
++  REXSYS_WARN("trace {} handle {:08X} thread {} lr {:08X}", op, h, thread ? thread->thread_id() : 0, lr);
++}
++
++void XObject::ReportLongWait() {
++  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
++  if (!thread || !thread->thread_state()) {
++    REXSYS_WARN("long wait (>15s): host thread on handle {:08X} type {}", handle(), int(type()));
++    return;
++  }
++  auto* ctx = thread->thread_state()->context();
++  auto* mem = memory();
++  // Guest call chain from the PPC back-chain: [sp] = caller sp, saved LR at caller_sp - 8.
++  std::string chain = fmt::format("{:08X}", uint32_t(ctx->lr));
++  uint32_t sp = ctx->r1.u32;
++  // Only touch committed, readable guest pages: a bad back-chain must never fault.
++  auto readable = [mem](uint32_t guest) {
++#ifdef _WIN32
++    MEMORY_BASIC_INFORMATION mbi{};
++    auto* host = mem->TranslateVirtual(guest);
++    return VirtualQuery(host, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
++           (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ |
++                           PAGE_EXECUTE_READWRITE)) && !(mbi.Protect & PAGE_GUARD);
++#else
++    return false;
++#endif
++  };
++  for (int i = 0; i < 10 && readable(sp); i++) {
++    uint32_t caller_sp = rex::memory::load_and_swap<uint32_t>(mem->TranslateVirtual(sp));
++    if (caller_sp <= sp || caller_sp - sp > 0x100000 || !readable(caller_sp - 8)) break;
++    chain += fmt::format(" < {:08X}", rex::memory::load_and_swap<uint32_t>(mem->TranslateVirtual(caller_sp - 8)));
++    sp = caller_sp;
++  }
++  REXSYS_WARN("long wait (>15s): thread {} on handle {:08X} type {} | lr chain {}",
++              thread->thread_id(), handle(), int(type()), chain);
++}
++
+ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
+                        uint64_t* opt_timeout) {
+   auto wait_handle = GetWaitHandle();
+@@ -212,8 +274,19 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
+                                       TimeoutTicksToMs(*opt_timeout)))
+                                 : std::chrono::milliseconds::max();
+ 
++  TraceHandleOp(opt_timeout ? "wait(timed)" : "wait");
+   XThread::CheckTitleTermination();
+-  auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
++  auto result = rex::thread::WaitResult::kTimeout;
++  if (!opt_timeout) {
++    // Long-wait watchdog: report infinite waits that last over 15 s, then keep waiting.
++    result = rex::thread::Wait(wait_handle, alertable ? true : false, std::chrono::seconds(15));
++    if (result == rex::thread::WaitResult::kTimeout) {
++      ReportLongWait();
++      result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
++    }
++  } else {
++    result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
++  }
+   XThread::CheckTitleTermination();
+   switch (result) {
+     case rex::thread::WaitResult::kSuccess:
+@@ -264,6 +337,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
+                                uint64_t* opt_timeout) {
+   std::vector<rex::thread::WaitHandle*> wait_handles(count);
+   for (size_t i = 0; i < count; ++i) {
++    objects[i]->TraceHandleOp("wait-multi");
+     wait_handles[i] = objects[i]->GetWaitHandle();
+     assert_not_null(wait_handles[i]);
+   }
+diff --git a/src/system/xsemaphore.cpp b/src/system/xsemaphore.cpp
+index db830e4..f053f2a 100644
+--- a/src/system/xsemaphore.cpp
++++ b/src/system/xsemaphore.cpp
+@@ -39,6 +39,7 @@ bool XSemaphore::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
+ }
+ 
+ bool XSemaphore::ReleaseSemaphore(int32_t release_count, int32_t* out_previous_count) {
++  TraceHandleOp("release");
+   int32_t previous_count = 0;
+   bool success = semaphore_->Release(release_count, &previous_count);
+   if (out_previous_count) {
