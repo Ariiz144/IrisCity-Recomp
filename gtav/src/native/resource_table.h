@@ -36,6 +36,8 @@ struct ResourceHandle {
 void OnRegisterResource(ResourceKind kind, uint32_t guest_obj, uint32_t backing_phys, bool streamed);
 void OnUnregisterResource(uint32_t guest_obj);
 void OnReleaseResource(uint32_t guest_obj, uint32_t new_refcount);
+void OnEvictResourceRange(uint32_t start, uint32_t end, bool is_physical);
+void OnResourceMapFree(uint32_t virt_chunks, uint32_t phys_chunks);
 void OnSetRenderTarget(uint32_t index, uint32_t surface);
 void OnSetDepthStencilSurface(uint32_t surface);
 

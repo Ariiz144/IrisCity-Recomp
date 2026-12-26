@@ -325,6 +325,31 @@ REX_HOOK_RAW(sub_8380FA70) {
   if (res && ctx.r3.u32 == 0) OnReleaseResource(res, 0);
 }
 
+// pgRscBuilder::FreeMemory(datResourceMap&) - frees virtual/physical .rpf resource chunks in bulk.
+// Layout verified from sub_8322E3D8 / sub_83234598:
+//   +0 u8 virtual_count, +1 u8 physical_count, +8 DatResourceChunk[]: {src(+0), dst(+4), size(+8)}, stride 12.
+REX_EXTERN(__imp__sub_83234598);
+REX_HOOK_RAW(sub_83234598) {
+  const uint32_t map = ctx.r3.u32;
+  if (map) {
+    const uint32_t v_count = base[map + 0];
+    const uint32_t p_count = base[map + 1];
+    if (v_count <= 128 && p_count <= 128 && v_count + p_count <= 128) {
+      for (uint32_t i = 0; i < v_count; ++i) {
+        const uint32_t off = map + 8 + i * 12;
+        const uint32_t dst = ReadBe32(base, off + 4);
+        const uint32_t sz = ReadBe32(base, off + 8);
+        if (dst && sz) {
+          const uint64_t end = uint64_t(dst) + sz;
+          OnEvictResourceRange(dst, end > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(end), false);
+        }
+      }
+      OnResourceMapFree(v_count, p_count);
+    }
+  }
+  __imp__sub_83234598(ctx, base);
+}
+
 // D3DDevice_SetRenderTarget(dev, index, surface)
 REX_EXTERN(__imp__sub_83807660);
 REX_HOOK_RAW(sub_83807660) {
