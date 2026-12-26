@@ -85,7 +85,6 @@
 
 REXCVAR_DECLARE(std::string, gtav_native_spirv_dir);
 REXCVAR_DECLARE(bool, gtav_native_compile);
-REXCVAR_DECLARE(bool, gtav_native_flicker_catch);
 REXCVAR_DEFINE_BOOL(gtav_native_strict_dxt1_resolve, true, "GTAV",
                     "Reject incompatible resolved textures for DXT1 fetches");
 REXCVAR_DEFINE_BOOL(gtav_native_restamp_writebacks, true, "GTAV",
@@ -418,16 +417,13 @@ REXCVAR_DEFINE_INT32(gtav_native_dump_frames, 1, "GTAV",
                      "Frame dumps: one request (F9) dumps this many consecutive frames (~350 MB each)");
 REXCVAR_DEFINE_BOOL(gtav_native_scissor, true, "GTAV",
                     "Apply the guest's scissor rectangle to draws (off: draws cover the whole target)");
-REXCVAR_DEFINE_BOOL(gtav_native_write_watch_verify, false, "GTAV",
-                    "Native renderer: also hash textures and buffers the write watch says are unchanged, and "
-                    "log how many had changed (diagnostic)");
 REXCVAR_DEFINE_BOOL(gtav_native_tile_penumbra_all, true, "GTAV",
                     "Deferred sun lighting: every 16x16 tile takes the per-pixel penumbra variant "
                     "(variant made by the shader compiler); false uses the game's classification (blocky)");
 
 namespace plume {
-extern bool g_colorInputAttachments;  // plume-gtav.patch
-extern std::atomic<uint32_t> g_statRenderPasses;   // plume-gtav.patch
+extern bool g_colorInputAttachments;  // vendor/plume
+extern std::atomic<uint32_t> g_statRenderPasses;   // vendor/plume
 }
 
 namespace gtav::native {
@@ -436,30 +432,6 @@ using namespace plume;
 namespace regs = xenos_regs;
 
 namespace {
-
-// Tree-orb diagnostic (F11 cycles, logs/diag_mode sets): on the draws picked by
-// GTAV_NATIVE_DIAG_PS / GTAV_NATIVE_DIAG_VS=hash,hash or ALL (default: VS 49CD0CC3ED116BB1),
-// override one pipeline stage to find the one that drops the leaf pixels.
-enum DiagMode : uint32_t { kDiagOff, kDiagDepthAlways, kDiagNoCull, kDiagFlat, kDiagFlatDepthAlways, kDiagModes };
-const char* const kDiagNames[kDiagModes] = {"off", "depth_always", "no_cull", "flat", "flat+depth_always"};
-std::atomic<uint32_t> g_diag_mode{kDiagOff};
-
-REXCVAR_DEFINE_INT32(gtav_native_diag_all, 0, "GTAV",
-                     "Diagnostic: apply this F11 mode to every draw (3 = flat pixel shader; for GPU-cost A/B)");
-
-uint32_t DiagFor(uint64_t vs_hash, uint64_t ps_hash) {
-  if (int32_t all = REXCVAR_GET(gtav_native_diag_all); all > 0 && all < int32_t(kDiagModes)) return uint32_t(all);
-  uint32_t mode = g_diag_mode.load(std::memory_order_relaxed);
-  if (mode == kDiagOff) return kDiagOff;
-  static const std::string ps = std::getenv("GTAV_NATIVE_DIAG_PS") ? std::getenv("GTAV_NATIVE_DIAG_PS") : "";
-  static const std::string vs = std::getenv("GTAV_NATIVE_DIAG_VS") ? std::getenv("GTAV_NATIVE_DIAG_VS")
-                                : ps.empty()                        ? "49CD0CC3ED116BB1"
-                                                                    : "";
-  if (vs == "ALL") return mode;
-  bool picked = (!ps.empty() && ps.find(fmt::format("{:016X}", ps_hash)) != std::string::npos) ||
-                (!vs.empty() && vs.find(fmt::format("{:016X}", vs_hash)) != std::string::npos);
-  return picked ? mode : kDiagOff;
-}
 
 #if defined(__linux__) && !defined(__ANDROID__)
 constexpr uint32_t kTextureDescriptors = 65536;
@@ -479,7 +451,7 @@ constexpr uint64_t kUploadChunk = 64ull << 20;
 // Tallest render target: GTA V stacks its four 640x640 sun shadow cascades in one 640x2560 depth
 // surface, so 2048 rows lost the far cascade (distant scenery shadowed by garbage wedges).
 constexpr uint32_t kMaxTargetRows = 4096;
-constexpr uint32_t kSharedConstantsSize = 1792;  // see shader_common.h + xenosrecomp-gtav.patch
+constexpr uint32_t kSharedConstantsSize = 1792;  // see shader_common.h + vendor/XenosRecomp
 // Indirect vertex fetch records (vfetchIndirect): 32 bytes per input location from byte 768.
 constexpr uint32_t kIndirectFetchRecords = 768;
 constexpr uint32_t kDummyStream = 15;  // vertex slot feeding zeros to inputs a declaration lacks
@@ -2316,11 +2288,6 @@ struct Backend::Impl {
   uint32_t alpha_to_mask_logged = 0;
   uint32_t alpha_funcs_logged = 0;
   uint32_t zero_textures_logged = 0;
-  uint64_t data_changed_draws = 0, data_checked_draws = 0;  // DrawDataHash mismatches at record time
-  uint64_t data_changed_snapped = 0, data_snapped_draws = 0;
-  std::vector<Backend::DrawNote> notes;  // this frame's draws (only with --gtav_native_flicker_catch)
-  bool take_notes = false;  // ... of them / all draws with a capture copy
-  std::set<uint64_t> data_changed_examples;  // RB_COLORCONTROL alpha functions already logged (bit per function)
 
   static uint64_t SampleGuest(uint32_t address, uint32_t size) {
     const uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(address);
@@ -2470,7 +2437,7 @@ struct Backend::Impl {
   // under the other value than the one the run started with get keys of their own (PipelineKey).
   bool rect_gs_capable = false, rect_gs_start = true;
   std::unique_ptr<RenderShader> blit_vs, blit_ps, fsr_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps,
-      depth_msaa_ps, depth_pack_msaa_ps, diag_flat_ps, alpha_ps;
+      depth_msaa_ps, depth_pack_msaa_ps, alpha_ps;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
   std::unique_ptr<RenderPipeline> depth_pack_msaa_pipeline;
@@ -2842,7 +2809,7 @@ struct Backend::Impl {
   }
 
   // Per-frame stats for the bring-up log.
-  uint32_t stat_draws = 0, stat_skipped = 0, stat_pipelines_created = 0, stat_textures = 0, stat_rewritten = 0;
+  uint32_t stat_draws = 0, stat_skipped = 0, stat_pipelines_created = 0, stat_textures = 0;
   // Draws lost this frame to work still in flight (logged per frame: a candidate for the one-frame
   // black flickers): pipeline still compiling, vertex shader or pixel shader SPIR-V not ready
   // (a missing pixel shader draws depth-only).
@@ -3519,8 +3486,6 @@ struct Backend::Impl {
     tile_gpu = true;
 #endif
     depth_ps = device->createShader(g_native_depth_ps, sizeof(g_native_depth_ps), "PSDepth", RenderShaderFormat::SPIRV);
-    diag_flat_ps = device->createShader(g_native_diag_flat_ps, sizeof(g_native_diag_flat_ps), "PSDiagFlat",
-                                        RenderShaderFormat::SPIRV);
     alpha_ps = device->createShader(g_native_alpha_ps, sizeof(g_native_alpha_ps), "PSAlpha", RenderShaderFormat::SPIRV);
     resolve_ps = device->createShader(g_native_resolve_ps, sizeof(g_native_resolve_ps), "PSResolve",
                                       RenderShaderFormat::SPIRV);
@@ -4062,15 +4027,9 @@ struct Backend::Impl {
       return t.descriptor;
     const bool watching = write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
     const bool watch_dirty = watching && t.texture && frame - t.full_frame < 64 && !t.watch.Clean();
-    // Watched copies still get a full check every 64 frames: writes the watch cannot see (the
-    // SDK writing guest memory through its raw physical view) were seen about once in 3 million
-    // lookups (--gtav_native_write_watch_verify).
+    // Watched copies still get a full check every 64 frames.
     if (t.texture && watching && frame - t.full_frame < 64 && !watch_dirty) {  // no guest write since
       tprof.watched++;
-      if (REXCVAR_GET(gtav_native_write_watch_verify) && HashGuestTexture(words) != t.raw_hash)
-        (write_watch::Pending(t.watch.ranges[0], t.watch.ranges[1]) ||
-                 (t.watch.ranges[3] && write_watch::Pending(t.watch.ranges[2], t.watch.ranges[3]))
-             ? watch_late : watch_missed)++;
       t.checked_frame = frame;
       return t.descriptor;
     }
@@ -4555,7 +4514,7 @@ struct Backend::Impl {
 
   uint64_t PipelineKey(const DrawCommand& d, uint64_t layout_hash, RenderTarget* const color[4],
                        uint32_t count, RenderTarget* depth, const uint8_t* r, RenderPrimitiveTopology topology,
-                       uint32_t spec, uint32_t diag, bool colorless = false) {
+                       uint32_t spec, bool colorless = false) {
     struct {
       uint64_t vs, ps;
       uint32_t topology, count, spec, msaa, diag, colorless;
@@ -4568,7 +4527,7 @@ struct Backend::Impl {
     k.topology = uint32_t(topology) | d.primitive << 8 | (d.primitive == 8 && rect_gs != rect_gs_start ? 1u << 16 : 0);
     k.count = count;
     k.spec = spec;
-    k.diag = diag;
+    k.diag = 0;  // reserved field kept for vk_pipelines.bin key compatibility
     k.colorless = colorless;
     k.msaa = AttachmentMsaa(color, count, depth, r);
     for (uint32_t i = 0; i < count; i++) k.formats[i] = uint32_t(color[i]->format);
@@ -4605,7 +4564,7 @@ struct Backend::Impl {
 
   RenderPipeline* Pipeline(uint64_t key, RenderShader* vs, RenderShader* ps, const vertex_layout::HostLayout& vl,
                            RenderTarget* const color[4], uint32_t count, RenderTarget* depth, const uint8_t* r,
-                           RenderPrimitiveTopology topology, uint32_t spec, bool rect_list, uint32_t diag,
+                           RenderPrimitiveTopology topology, uint32_t spec, bool rect_list,
                            bool colorless, uint64_t vs_hash, uint64_t ps_hash) {
     pipeline_failed = false;
     auto it = pipelines.find(key);
@@ -4635,7 +4594,6 @@ struct Backend::Impl {
                         !(no_depth_shadow && count && color[0]->format == RenderFormat::R16G16_SNORM);
     desc.depthWriteEnabled = depth && (dc & 4);
     desc.depthFunction = Compare((dc >> 4) & 7);
-    if (diag == kDiagDepthAlways || diag == kDiagFlatDepthAlways) desc.depthFunction = RenderComparisonFunction::ALWAYS;
     desc.depthClipEnabled = !REXCVAR_GET(gtav_native_depth_clamp);
     // GTAV_NATIVE_NO_STENCIL=1: bring-up diagnostic that ignores the stencil test.
     static const bool no_stencil = std::getenv("GTAV_NATIVE_NO_STENCIL") != nullptr;
@@ -4673,7 +4631,6 @@ struct Backend::Impl {
                     : cull_front            ? RenderCullMode::FRONT
                     : cull_back             ? RenderCullMode::BACK
                                             : RenderCullMode::NONE;
-    if (diag == kDiagNoCull) desc.cullMode = RenderCullMode::NONE;
     desc.frontFace = (mode & 4) ? RenderFrontFace::CLOCKWISE : RenderFrontFace::COUNTER_CLOCKWISE;
     desc.multisampling = RenderMultisampling(SampleCount(AttachmentMsaa(color, count, depth, r)));
     desc.dynamicDepthBiasEnabled = depth != nullptr;  // PolygonOffset, set per draw
@@ -4704,13 +4661,6 @@ struct Backend::Impl {
                           bd.blendOp == RenderBlendOperation::ADD && bd.srcBlendAlpha == RenderBlend::ONE &&
                           bd.dstBlendAlpha == RenderBlend::ZERO && bd.blendOpAlpha == RenderBlendOperation::ADD);
       bd.renderTargetWriteMask = uint8_t((mask >> (4 * i)) & 0xF);
-      if (diag == kDiagFlat || diag == kDiagFlatDepthAlways) {
-        // Magenta into RT0's colour only (also from the alpha-only leaf pass); RT0 alpha and the other
-        // G-buffer targets keep what is behind (the lighting pass reads RT0 alpha: writing it turned
-        // the magenta black).
-        bd.blendEnabled = false;
-        bd.renderTargetWriteMask = i == 0 ? 0x7 : 0;
-      }
     }
     desc.depthTargetFormat = depth ? depth->format : RenderFormat::UNKNOWN;
 
@@ -4737,7 +4687,7 @@ struct Backend::Impl {
     // Warm-up records: only pipelines whose shaders are the SPIR-V files of their hashes. Not while
     // the pixel shader is still being translated: the draw then goes out depth-only under the same
     // key, and a record of that (ps 0) made every later run draw those surfaces unlit (grey world).
-    if (vs && ps != diag_flat_ps.get() && !TileOverride(ps_hash) && (ps || !ps_hash)) {
+    if (vs && !TileOverride(ps_hash) && (ps || !ps_hash)) {
       PipelineBytesWriter w;
       uint8_t has_gs = desc.geometryShader != nullptr;
       PipelineFields(w, desc, elements, slots, sc, has_gs);
@@ -4946,7 +4896,7 @@ struct Backend::Impl {
   uint64_t slot_memo_hits = 0;
   uint64_t stat_pipeline_binds = 0;  // vkCmdBindPipeline calls (5% of the render thread in the driver, 11-15)
   uint32_t prof_frames = 0;
-  uint64_t tstats_watched_buffers = 0, watch_missed = 0, watch_late = 0;
+  uint64_t tstats_watched_buffers = 0;
 
   // The guest's ALU constants are big-endian: byte-swapped 16 bytes at a time into upload memory.
   // The capture shares a block between consecutive draws with equal constants (same offset).
@@ -4973,29 +4923,6 @@ struct Backend::Impl {
   }
 
   void Draw(RenderCommandList* list, const FramePacket& f, const DrawCommand& d) {
-    // --gtav_native_flicker_catch: what the inspector shows about each draw.
-    size_t note = 0;
-    uint32_t skipped = 0, uploads = 0, rewritten = 0;
-    if (take_notes) {
-      Backend::DrawNote& n = notes.emplace_back();
-      n = {d.vs_hash, d.ps_hash, d.render_targets[0], d.depth_stencil, d.streams[0].address, d.streams[0].size,
-           d.streams[0].stride, d.indexed ? d.index_address : 0, d.start, d.count, d.primitive, d.base_vertex,
-           {}, uint8_t(d.snap_vertices != 0), 0, 0, 0};
-      const uint8_t* fetch = f.At(d.fetch);
-      for (uint32_t slot = 0, k = 0; slot < 32 && k < 4; slot++) {
-        uint32_t w0 = be32(fetch + slot * 24), w1 = be32(fetch + slot * 24 + 4);
-        if ((w0 & 3) == 2 && (w1 & ~0xFFFu)) n.tex[k++] = w1 & ~0xFFFu;
-      }
-      if (d.vs_consts) {
-        const uint8_t* c = f.At(d.vs_consts);
-        for (uint32_t i = 0; i < 48; i++) {
-          uint32_t w = be32(c + 4 * i);
-          std::memcpy(&n.vsc[i], &w, 4);
-        }
-      }
-      note = notes.size() - 1;
-      skipped = stat_skipped + main_ctx.skipped, uploads = stat_textures, rewritten = stat_rewritten;
-    }
     DrawRecord rec;
     if (DrawFront(list, f, d, rec)) {
       if (stream) {  // a worker finishes it
@@ -5007,12 +4934,6 @@ struct Backend::Impl {
         DrawBack(list, main_ctx, f, rec);
         if (dumping && main_ctx.draws != drawn) DumpAfterDraw(list, f.At(d.regs));
       }
-    }
-    if (take_notes) {
-      auto& m = notes[note];
-      m.skipped = stat_skipped + main_ctx.skipped != skipped;
-      m.uploads = uint8_t(std::min<uint32_t>(stat_textures - uploads, 255));
-      m.rewritten = stat_rewritten != rewritten;
     }
   }
 
@@ -5119,7 +5040,7 @@ struct Backend::Impl {
     uint64_t conv_bytes[4] = {}, conv_draws[4] = {};
     uint64_t snap_hits = 0, snap_misses = 0, rect_hits = 0, rect_misses = 0;
     uint64_t prehash_hits = 0, prehash_late = 0, prehash_misses = 0;
-    uint64_t watched_buffers = 0, watch_missed = 0, watch_late = 0;
+    uint64_t watched_buffers = 0;
     void BeginFrame(bool profile) {
       draw_state = DrawState{};
       last_vs.valid = last_ps.valid = false;  // upload memory is per frame
@@ -5601,21 +5522,6 @@ struct Backend::Impl {
   bool DrawFront(RenderCommandList* list, const FramePacket& f, const DrawCommand& d, DrawRecord& rec) {
     prof.Start();
     const uint8_t* r = f.At(d.regs);
-    // Did the game rewrite this draw's vertex/index memory since the D3D call? (logged with the
-    // record-time profile every 300 frames)
-    // Only draws hashed at capture (--gtav_native_check_draw_data).
-    if (d.data_hash &&
-        DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); }) != d.data_hash) {
-      data_changed_draws++;
-      if (d.snap_vertices) {
-        data_changed_snapped++;  // drawn from a copy (fence copy, --gtav_native_snapshot_draws)
-      } else {
-        stat_rewritten++;  // mostly buffers the game fills after the D3D call (harmless)
-        if (data_changed_examples.size() < 6) data_changed_examples.insert(d.ps_hash);
-      }
-    }
-    if (d.snap_vertices) data_snapped_draws++;
-    data_checked_draws += d.data_hash != 0;
     // GTAV_NATIVE_SKIP_PS / GTAV_NATIVE_SKIP_VS=hash,hash: bring-up diagnostic that drops draws using
     // these pixel / vertex shaders (bisecting the lighting pass).
     static const std::string skip_ps = std::getenv("GTAV_NATIVE_SKIP_PS") ? std::getenv("GTAV_NATIVE_SKIP_PS") : "";
@@ -5961,8 +5867,6 @@ struct Backend::Impl {
     }
     prof.Mark(prof.streams);
 
-    uint32_t diag = count ? DiagFor(d.vs_hash, d.ps_hash) : kDiagOff;
-    if (diag == kDiagFlat || diag == kDiagFlatDepthAlways) ps = diag_flat_ps.get();
     // --gtav_native_keep_targets: the same for draws into a subset of the bound attachments. GTA's
     // G-buffer fill alternates between its four colour targets and the first one alone (colour mask
     // 0 for the others), and its lighting between colour + depth and colour alone: 7-12 passes over
@@ -5984,9 +5888,9 @@ struct Backend::Impl {
         kept_targets++;
       }
     }
-    uint64_t pkey = PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, diag, colorless);
+    uint64_t pkey = PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, colorless);
     RenderPipeline* pipeline =
-        Pipeline(pkey, vs, ps, vl, bind_color, bind_count, depth, r, topo.topology, spec, d.primitive == 8, diag, colorless,
+        Pipeline(pkey, vs, ps, vl, bind_color, bind_count, depth, r, topo.topology, spec, d.primitive == 8, colorless,
                  d.vs_hash, d.ps_hash);
     if (!pipeline) {
       stat_skipped++;
@@ -6120,8 +6024,6 @@ struct Backend::Impl {
     if (b.alloc && watching && b.size == host_size && b.watch.ranges[0] == physical &&
         b.watch.ranges[1] == guest_size && frame - b.full_frame < 64 && b.watch.Clean()) {  // unchanged
       rc.watched_buffers++;
-      if (REXCVAR_GET(gtav_native_write_watch_verify) && Hash(guest, guest_size) != b.content)
-        (write_watch::Pending(physical, uint32_t(guest_size)) ? rc.watch_late : rc.watch_missed)++;
       b.checked_frame.store(frame, std::memory_order_release);
       return b.alloc.Ref();
     }
@@ -6451,8 +6353,8 @@ struct Backend::Impl {
       uint32_t stride = std::max(sb.stride, 1u);
       uint32_t vertices = (sb.size - sb.offset) / stride;
       uint32_t host_stride = vl.host_stride[s];
-      const bool snapped = d.snap_vertices && !inline_data && !rec.indirect;
-      if (snapped) vertices = d.snap_vertices;  // the snapshot starts at vertex snap_first
+      const bool snapped = d.snap_vertices && !inline_data && !rec.indirect && d.snap_stream_vertices[s];
+      if (snapped) vertices = d.snap_stream_vertices[s];  // the snapshot starts at vertex snap_first
       uint32_t rect_skip = 0;  // rect lists: only the vertices the rects use (RectGather)
       if (rect_cpu) {
         rect_skip = std::min(vertices, rect_min);
@@ -6733,7 +6635,7 @@ struct Backend::Impl {
     snap_hits += rc.snap_hits, snap_misses += rc.snap_misses;
     rect_hits += rc.rect_hits, rect_misses += rc.rect_misses;
     prehash_hits += rc.prehash_hits, prehash_late += rc.prehash_late, prehash_misses += rc.prehash_misses;
-    tstats_watched_buffers += rc.watched_buffers, watch_missed += rc.watch_missed, watch_late += rc.watch_late;
+    tstats_watched_buffers += rc.watched_buffers;
     buffer_bytes_total += rc.buffer_bytes;
     snap_bytes_total += rc.snap_bytes;
     for (auto& b : rc.dead_buffers) dead_buffers.push_back(std::move(b));
@@ -6752,7 +6654,7 @@ struct Backend::Impl {
     for (int i = 0; i < 4; i++) rc.conv_bytes[i] = rc.conv_draws[i] = 0;
     rc.snap_hits = rc.snap_misses = rc.rect_hits = rc.rect_misses = 0;
     rc.prehash_hits = rc.prehash_late = rc.prehash_misses = 0;
-    rc.watched_buffers = rc.watch_missed = rc.watch_late = 0;
+    rc.watched_buffers = 0;
     rc.buffer_bytes = rc.snap_bytes = 0;
   }
 
@@ -8063,9 +7965,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.PassStamp(list, "frame start");
   }
   s.grow_list = list;
-  s.stat_draws = s.stat_skipped = s.stat_pipelines_created = s.stat_textures = s.stat_rewritten = 0;
-  s.notes.clear();
-  s.take_notes = REXCVAR_GET(gtav_native_flicker_catch);
+  s.stat_draws = s.stat_skipped = s.stat_pipelines_created = s.stat_textures = 0;
   s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = 0;
   s.tile_split = 0;
   s.fetch_candidates = 0;
@@ -8106,10 +8006,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   s.main_ctx.BeginFrame(s.prof.on);
   s.slot_blocks_used = 0;
-  // Dump frames and the flicker inspector log per draw, in order, and the vertex conversion
-  // threads take their work from one thread: those frames are recorded on this thread alone.
+  // Dump frames log per draw, in order, and the vertex conversion threads take their work from one
+  // thread: those frames are recorded on this thread alone.
   // (`stream` is `list`: its replay thread then only makes the plume calls.)
-  s.stream = !s.dumping && !s.take_notes && !s.converter ? stream : nullptr;
+  s.stream = !s.dumping && !s.converter ? stream : nullptr;
   if (s.stream) {
     s.stream->SetUser(&Impl::StreamReplay, &s);
     s.stream_frame = &f;
@@ -8239,14 +8139,6 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     a.streams += k * s.prof.streams, a.pipe += k * s.prof.pipe, a.submit += k * s.prof.submit;
     if (++s.prof_frames == 300) {
       double n = s.prof_frames;
-      std::string ex;
-      for (uint64_t h : s.data_changed_examples) ex += fmt::format(" {:016X}", h);
-      if (s.data_checked_draws)
-        REXLOG_INFO("[native] draw data rewritten after capture: {} of {} draws, {} of them drawn from the capture "
-                    "copy ({} draws copied; others ps{})",
-                    s.data_changed_draws, s.data_checked_draws, s.data_changed_snapped, s.data_snapped_draws, ex);
-      s.data_changed_draws = s.data_checked_draws = s.data_changed_snapped = s.data_snapped_draws = 0;
-      s.data_changed_examples.clear();
       REXLOG_INFO("[native] record ms per frame: setup {:.2f} consts {:.2f} textures {:.2f} streams {:.2f} "
                   "pipeline {:.2f} bind+draw {:.2f} (draws only; {} draws this frame)",
                   a.setup / n, a.consts / n, a.fetch / n, a.streams / n, a.pipe / n, a.submit / n, s.stat_draws);
@@ -8312,13 +8204,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       if (write_watch::Enabled()) {
         auto ws = write_watch::TakeStats();
         REXLOG_INFO("[native]   write watch per frame: {:.0f} textures and {:.0f} buffers unchanged without a hash, "
-                    "{:.0f} pages written ({:.2f} ms to collect){}",
-                    t.watched / n, s.tstats_watched_buffers / n, ws.pages / n, ws.ms / n,
-                    REXCVAR_GET(gtav_native_write_watch_verify)
-                        ? fmt::format(", {} changes missed, {} written after the harvest (verify)", s.watch_missed,
-                                      s.watch_late)
-                        : std::string());
-        s.watch_missed = s.watch_late = 0;
+                    "{:.0f} pages written ({:.2f} ms to collect)",
+                    t.watched / n, s.tstats_watched_buffers / n, ws.pages / n, ws.ms / n);
         s.tstats_watched_buffers = 0;
       }
       s.slot_memo_hits = 0;
@@ -8392,8 +8279,6 @@ bool Backend::Dumping() const { return impl_->dumping; }
 
 void Backend::RequestDump() { impl_->dump_request = true; }
 
-const std::vector<Backend::DrawNote>& Backend::LastNotes() const { return impl_->notes; }
-
 uint32_t Backend::Preparing() const {
   const uint32_t gate = impl_->pipeline_warmer.GateLeft();
   if (!impl_->held_run && !gate) return 0;
@@ -8412,7 +8297,7 @@ void Backend::SamplePassTimes(uint32_t frames) {  // render thread
 
 Backend::FrameStats Backend::LastStats() const {
   return {impl_->stat_draws, impl_->stat_skipped, impl_->stat_pipelines_created, impl_->stat_textures,
-          impl_->stat_rewritten, impl_->stat_tex_creates, impl_->stat_buf_creates,
+          impl_->stat_tex_creates, impl_->stat_buf_creates,
           impl_->t_shader, impl_->t_pipeline, impl_->t_texture, impl_->t_resolve,
           impl_->t_evict, impl_->t_prehash, impl_->t_harvest, impl_->t_front, impl_->t_stream_wait,
           impl_->t_writeback, impl_->t_tex_create, impl_->t_buf_create};
@@ -8719,14 +8604,6 @@ void Backend::WriteDump() {
   }
   s.dump_readback->unmap();
   REXLOG_INFO("[native] dumped {} resolves of frame {} to {}", s.dump_infos.size(), s.dump_frame, dir);
-}
-
-void CycleDiagMode() { SetDiagMode(g_diag_mode.load() + 1); }
-
-void SetDiagMode(uint32_t mode) {
-  mode %= kDiagModes;
-  g_diag_mode.store(mode);
-  REXLOG_INFO("[native] tree diagnostic mode {} ({})", mode, kDiagNames[mode]);
 }
 
 }  // namespace gtav::native

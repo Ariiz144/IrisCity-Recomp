@@ -22,10 +22,6 @@ namespace gtav::native {
 struct FramePacket;
 class DeferredCommandList;
 
-// Tree-orb diagnostic (backend.cpp DiagFor): F11 cycles the mode, logs/diag_mode sets it.
-void CycleDiagMode();
-void SetDiagMode(uint32_t mode);
-
 class Backend {
  public:
   Backend();
@@ -58,7 +54,6 @@ class Backend {
   // Counters of the last executed frame, for the hitch log.
   struct FrameStats {
     uint32_t draws, skipped, pipelines_created, textures;
-    uint32_t rewritten;  // draws whose guest data changed since the D3D call, drawn without a copy
     uint32_t tex_creates, buf_creates;
     double shader_ms, pipeline_ms, texture_ms, resolve_ms;  // time in cache misses / resolves
     double evict_ms, prehash_ms, harvest_ms, front_ms, stream_wait_ms, writeback_ms;
@@ -73,17 +68,6 @@ class Backend {
   // Times the next `frames` frames pass by pass (as --gtav_native_pass_gpu_times does) and logs the
   // table once; the renderer calls it when the GPU frame becomes very slow (--gtav_native_slow_gpu_ms).
   void SamplePassTimes(uint32_t frames);
-
-  // One line per draw of the last executed frame, for the glitch inspector (--gtav_native_flicker_catch).
-  struct DrawNote {
-    uint64_t vs, ps;
-    uint32_t rt0, depth, vb, vb_size, stride, ib, start, count, prim;
-    int32_t base_vertex;
-    uint32_t tex[4];  // base addresses of the first four bound textures
-    uint8_t copied, rewritten, skipped, uploads;  // data from a copy / changed since the D3D call / texture uploads
-    float vsc[48];  // vertex shader constants c0-c11 (only those the shader reads are captured)
-  };
-  const std::vector<DrawNote>& LastNotes() const;
 
   // Frame dump (--gtav_native_dump_frame=N): every resolve of guest frame N is captured right
   // after it executes; WriteDump saves them as PNGs once the frame's fence passed.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the Linux release package (docs/RELEASE_CLEANROOM.md, "Linux"). Needs the SDK installed
-# at rexglue-sdk/out/install/linux-amd64 (v0.10.0 + rexglue-sdk-gtav-linux.patch, Release),
-# XenosRecomp built in build/xenosrecomp (+ xenosrecomp-gtav.patch), clang-20 / lld-20 / llvm-nm,
+# at rexglue-sdk/out/install/linux-amd64 (v0.10.0 + vendor/rexglue-sdk, ffmpeg, sdl3; Release),
+# XenosRecomp built in build/xenosrecomp (vendor/XenosRecomp), clang-20 / lld-20 / llvm-nm,
 # and the official LLVM 19.1.5 Linux release unpacked (LLVM-19.1.5-Linux-X64.tar.xz).
 # usage: build_release_linux.sh OUT_DIR LLVM_DIR LICENSES_DIR
 #   LICENSES_DIR  LLVM.txt, DirectXShaderCompiler.txt, third_party/GPL-3.0.txt
