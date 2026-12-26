@@ -1,5 +1,5 @@
 // SPIR-V made by an older shader translation is thrown away and translated again on use.
-// kSpirvStamp changes with every change to what a shader translates to (xenosrecomp-gtav.patch,
+// kSpirvStamp changes with every change to what a shader translates to (vendor/XenosRecomp,
 // constant_array_fix.h, the DXC arguments); the stamp file sits in the SPIR-V folder. Shared by the
 // game (shader_compiler.cpp) and the launcher's phone shader translation (loader/src/install.cpp).
 #pragma once

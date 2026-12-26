@@ -3,7 +3,7 @@
 // Guest vertex data is big-endian and may use formats desktop GPUs lack (10:10:10:2), so each
 // stream is repacked on upload into a host layout: every element is byte-swapped by its own
 // component size and the unsupported packed formats are widened. Locations must match the
-// USAGE_LOCATIONS table in XenosRecomp (xenosrecomp-gtav.patch).
+// USAGE_LOCATIONS table in XenosRecomp (vendor/XenosRecomp).
 
 #pragma once
 

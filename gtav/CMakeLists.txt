@@ -338,6 +338,10 @@ if(NOT WIN32)
     find_package(SDL3 REQUIRED CONFIG COMPONENTS Headers)
     set(PLUME_SDL3_VULKAN_ENABLED ON CACHE BOOL "" FORCE)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/plume" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume")
+    file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/plume/"
+         DESTINATION "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume")
+endif()
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume ${CMAKE_BINARY_DIR}/plume EXCLUDE_FROM_ALL)
 set_target_properties(plume PROPERTIES POSITION_INDEPENDENT_CODE ON)
 option(GTAV_NATIVE_VALIDATION "Enable the Vulkan validation layer on the native renderer's instance" OFF)
@@ -488,7 +492,7 @@ if(NOT WIN32 AND NOT APPLE AND NOT ANDROID)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/dxc_wrapper.sh ${GTAV_TOOLS_DIR}/dxc
             COMMAND chmod +x ${GTAV_TOOLS_DIR}/dxc
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/XenosRecomp/XenosRecomp/shader_common.h ${GTAV_TOOLS_DIR}/shader_common.h
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/XenosRecomp/XenosRecomp/shader_common.h ${GTAV_TOOLS_DIR}/shader_common.h
             VERBATIM)
     endif()
 elseif(APPLE AND NOT GTAV_IOS)
@@ -501,7 +505,7 @@ elseif(APPLE AND NOT GTAV_IOS)
         COMMAND ${CMAKE_COMMAND} -E make_directory ${GTAV_TOOLS_DIR}/lib
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GTAV_DXC_DIR}/lib/arm64/libdxcompiler.dylib ${GTAV_TOOLS_DIR}/lib/libdxcompiler.dylib
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/XenosRecomp/XenosRecomp/shader_common.h ${GTAV_TOOLS_DIR}/shader_common.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/XenosRecomp/XenosRecomp/shader_common.h ${GTAV_TOOLS_DIR}/shader_common.h
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/release/macho_tool.py
                 ${GTAV_XR_BIN} ${GTAV_TOOLS_DIR}/XenosRecomp
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/release/macho_tool.py
