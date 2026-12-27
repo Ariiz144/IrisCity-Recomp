@@ -76,6 +76,11 @@ class Backend {
   // Draws `descriptor` (a 2D texture in the heap) over the bound framebuffer.
   void Blit(plume::RenderCommandList* list, uint32_t descriptor, plume::RenderFormat target_format);
 
+  // Phase E native TAA: resolves `front_descriptor` against the previous frame's history (with
+  // 3x3 closest-depth dilation, YCoCg variance clipping, Catmull-Rom history, and optional RCAS).
+  // Returns `front_descriptor` unchanged when gtav_native_taa == 0.
+  uint32_t ApplyTaa(plume::RenderCommandList* list, uint32_t front_descriptor);
+
   // Draws `value` as an on-screen counter with its top-left corner at (x, y).
   void DrawCounter(plume::RenderCommandList* list, uint32_t value, int32_t x, int32_t y, uint32_t scale,
                    plume::RenderFormat target_format);

@@ -1568,6 +1568,12 @@ class Renderer {
       list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     }
     if (front) {
+      front_descriptor = backend_.ApplyTaa(list_, front_descriptor);
+      list_->barriers(plume::RenderBarrierStage::GRAPHICS,
+                      plume::RenderTextureBarrier(target, plume::RenderTextureLayout::COLOR_WRITE));
+      list_->setFramebuffer(framebuffers_[image].get());
+      list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+      list_->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are wider than 16:9: keep the game's aspect ratio with black bars.
       {

@@ -189,30 +189,139 @@ float3 EvalFsrRcas(uint texIdx, uint sampIdx, float2 uv, float sharpness) {
     float3 f = tex.SampleLevel(samp, uv + float2( rcp.x, 0.0), 0).rgb;
     float3 h = tex.SampleLevel(samp, uv + float2(0.0,  rcp.y), 0).rgb;
 
-    float bL = FsrLuma(b), dL = FsrLuma(d), eL = FsrLuma(e), fL = FsrLuma(f), hL = FsrLuma(h);
-    // Edge direction & contrast detection (EASU-inspired diagonal/axis adaptive blend).
-    float gH = abs(dL - fL);
-    float gV = abs(bL - hL);
-    float3 soft = (e + b + d + f + h) * 0.2;
-    float edgeStrength = saturate((gH + gV) * 1.5);
-    float3 base = lerp(e, soft, 0.06 * (1.0 - edgeStrength));
+    float s = saturate(sharpness);
+    if (s < 0.005) return e;
 
-    // RCAS robust contrast-adaptive sharpening (clamped to prevent ringing).
-    float mnL = saturate(min(min(min(dL, fL), min(bL, hL)), eL));
-    float mxL = saturate(max(max(max(dL, fL), max(bL, hL)), eL));
-    float peak = -1.0 / lerp(8.0, 5.0, saturate(sharpness));
-    float hitMin = mnL / max(4.0 * mxL, 1e-4);
-    float hitMax = (1.0 - mxL) / min(4.0 * mnL - 4.0, -1e-4);
-    float lobe = max(-hitMin, hitMax);
-    lobe = clamp(lobe, peak, 0.0);
+    // Corner taps for better edge/halo awareness (true AMD FidelityFX CAS).
+    float3 a = tex.SampleLevel(samp, uv + float2(-rcp.x, -rcp.y), 0).rgb;
+    float3 c = tex.SampleLevel(samp, uv + float2( rcp.x, -rcp.y), 0).rgb;
+    float3 g = tex.SampleLevel(samp, uv + float2(-rcp.x,  rcp.y), 0).rgb;
+    float3 i = tex.SampleLevel(samp, uv + float2( rcp.x,  rcp.y), 0).rgb;
 
-    float3 outRgb = (lobe * (b + d + f + h) + base) / max(4.0 * lobe + 1.0, 1e-4);
-    // Clamp strictly to local 5-tap min/max neighborhood to eliminate halos.
-    float3 mnC = min(min(min(d, f), min(b, h)), e);
-    float3 mxC = max(max(max(d, f), max(b, h)), e);
-    return clamp(outRgb, mnC, mxC);
+    // Soft min/max (5-tap cross blended with 3x3 box per AMD CAS spec).
+    float3 mn5 = min(min(min(d, f), min(b, h)), e);
+    float3 mx5 = max(max(max(d, f), max(b, h)), e);
+    float3 mn9 = min(mn5, min(min(a, c), min(g, i)));
+    float3 mx9 = max(mx5, max(max(a, c), max(g, i)));
+    float3 mnC = 0.5 * (mn5 + mn9);
+    float3 mxC = 0.5 * (mx5 + mx9);
+
+    float3 amp = saturate(min(mnC, 2.0 - mxC) / max(mxC, 1e-4));
+    amp = sqrt(amp);
+    // True linear CAS response: 0.0 = untouched, 0.5 = crisp, 1.0 = strong (-1/3.8 peak lobe).
+    float peak = lerp(0.0, -1.0 / 3.8, s);
+    float3 w = amp * peak;
+
+    // Per-channel contrast-adaptive sharpen with subtle anti-ringing guard.
+    float3 outRgb = (e + w * (b + d + f + h)) / max(1.0 + 4.0 * w, 0.25);
+    return saturate(clamp(outRgb, mn9 * 0.92, mx9 * 1.08));
 }
 
 float4 PSFsr(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     return float4(EvalFsrRcas(g_Push.TextureIndex, g_Push.SamplerIndex, uv, g_Push.Scale), 1.0);
+}
+
+// Standalone single-pass FXAA 3.11-style edge-tracing anti-aliasing (--gtav_native_fxaa).
+// Runs BEFORE the final AMD CAS sharpening pass and NEVER inside the TAA history feedback loop.
+float3 ApplyFxaa311(Texture2D<float4> tex, SamplerState samp, float2 uv, float2 rcp) {
+    float3 cC  = tex.SampleLevel(samp, uv, 0).rgb;
+    float3 cN  = tex.SampleLevel(samp, uv + float2( 0.0, -rcp.y), 0).rgb;
+    float3 cS  = tex.SampleLevel(samp, uv + float2( 0.0,  rcp.y), 0).rgb;
+    float3 cW  = tex.SampleLevel(samp, uv + float2(-rcp.x,  0.0), 0).rgb;
+    float3 cE  = tex.SampleLevel(samp, uv + float2( rcp.x,  0.0), 0).rgb;
+    float3 cNW = tex.SampleLevel(samp, uv + float2(-rcp.x, -rcp.y), 0).rgb;
+    float3 cNE = tex.SampleLevel(samp, uv + float2( rcp.x, -rcp.y), 0).rgb;
+    float3 cSW = tex.SampleLevel(samp, uv + float2(-rcp.x,  rcp.y), 0).rgb;
+    float3 cSE = tex.SampleLevel(samp, uv + float2( rcp.x,  rcp.y), 0).rgb;
+
+    float lC = FsrLuma(cC);
+    float lN = FsrLuma(cN), lS = FsrLuma(cS), lW = FsrLuma(cW), lE = FsrLuma(cE);
+    float lNW = FsrLuma(cNW), lNE = FsrLuma(cNE), lSW = FsrLuma(cSW), lSE = FsrLuma(cSE);
+
+    float lMin = min(lC, min(min(lN, lS), min(lW, lE)));
+    float lMax = max(lC, max(max(lN, lS), max(lW, lE)));
+    float lRange = lMax - lMin;
+    if (lRange < max(0.0312, lMax * 0.125)) return cC;
+
+    float edgeH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lC) + abs(lSW + lSE - 2.0 * lS);
+    float edgeV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lC) + abs(lNE + lSE - 2.0 * lE);
+    bool isHoriz = edgeH >= edgeV;
+
+    float luma1 = isHoriz ? lN : lW;
+    float luma2 = isHoriz ? lS : lE;
+    float grad1 = abs(luma1 - lC);
+    float grad2 = abs(luma2 - lC);
+    bool is1Steep = grad1 >= grad2;
+    float gradScaled = 0.25 * max(grad1, grad2);
+
+    float stepLen = isHoriz ? rcp.y : rcp.x;
+    float lumaLocalAvg = 0.0;
+    if (is1Steep) {
+        stepLen = -stepLen;
+        lumaLocalAvg = 0.5 * (luma1 + lC);
+    } else {
+        lumaLocalAvg = 0.5 * (luma2 + lC);
+    }
+
+    float2 currUv = uv;
+    if (isHoriz) currUv.y += stepLen * 0.5;
+    else currUv.x += stepLen * 0.5;
+
+    float2 offset = isHoriz ? float2(rcp.x, 0.0) : float2(0.0, rcp.y);
+    float2 uv1 = currUv - offset;
+    float2 uv2 = currUv + offset;
+
+    float lumaEnd1 = FsrLuma(tex.SampleLevel(samp, uv1, 0).rgb) - lumaLocalAvg;
+    float lumaEnd2 = FsrLuma(tex.SampleLevel(samp, uv2, 0).rgb) - lumaLocalAvg;
+    bool reached1 = abs(lumaEnd1) >= gradScaled;
+    bool reached2 = abs(lumaEnd2) >= gradScaled;
+
+    static const float kSteps[8] = {1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0};
+    if (!(reached1 && reached2)) {
+        [unroll]
+        for (int i = 0; i < 8; i++) {
+            if (!reached1) {
+                uv1 -= offset * kSteps[i];
+                lumaEnd1 = FsrLuma(tex.SampleLevel(samp, uv1, 0).rgb) - lumaLocalAvg;
+                reached1 = abs(lumaEnd1) >= gradScaled;
+            }
+            if (!reached2) {
+                uv2 += offset * kSteps[i];
+                lumaEnd2 = FsrLuma(tex.SampleLevel(samp, uv2, 0).rgb) - lumaLocalAvg;
+                reached2 = abs(lumaEnd2) >= gradScaled;
+            }
+            if (reached1 && reached2) break;
+        }
+    }
+
+    float dist1 = isHoriz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    float dist2 = isHoriz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    bool dir1 = dist1 < dist2;
+    float distFinal = min(dist1, dist2);
+    float edgeThickness = max(dist1 + dist2, 1e-5);
+    float pixelOffset = -distFinal / edgeThickness + 0.5;
+
+    bool isCenterSmaller = lC < lumaLocalAvg;
+    bool correctVariation = ((dir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isCenterSmaller;
+    float finalOffset = correctVariation ? pixelOffset : 0.0;
+
+    // Gentle sub-pixel aliasing blend (keeps textures sharp, smooths 1-px stairsteps).
+    float lAvg = (2.0 * (lN + lS + lW + lE) + (lNW + lNE + lSW + lSE)) / 12.0;
+    float subpix1 = saturate(abs(lAvg - lC) / max(lRange, 1e-4));
+    float subpix2 = (-2.0 * subpix1 + 3.0) * subpix1 * subpix1;
+    finalOffset = max(finalOffset, subpix2 * subpix2 * 0.50);
+
+    float2 sampleUv = uv;
+    if (isHoriz) sampleUv.y += finalOffset * stepLen;
+    else sampleUv.x += finalOffset * stepLen;
+    return tex.SampleLevel(samp, sampleUv, 0).rgb;
+}
+
+float4 PSFxaa(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    Texture2D<float4> tex = g_Textures[g_Push.TextureIndex];
+    SamplerState samp = g_Samplers[g_Push.SamplerIndex];
+    uint tw, th;
+    tex.GetDimensions(tw, th);
+    float2 rcp = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
+    return float4(ApplyFxaa311(tex, samp, uv, rcp), 1.0);
 }

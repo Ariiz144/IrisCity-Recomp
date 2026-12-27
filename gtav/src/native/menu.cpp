@@ -78,7 +78,11 @@ constexpr const char* kSettings[] = {
     "gtav_touch_scale",
     "gtav_native_render_scale",
     "gtav_native_msaa",
+    "gtav_native_fxaa",
+    "gtav_native_taa",
+    "gtav_native_sharpness",
     "gtav_lod_scale",
+    "gtav_detail_lod_scale",
     "gtav_settings_in_pause",
     "gtav_native_fsr",
     "gtav_native_max_anisotropy",
@@ -179,8 +183,8 @@ void ApplyLowEndPreset() {
   rex::cvar::SetFlagByName("gtav_fps_limit", "30");
   rex::cvar::SetFlagByName("gtav_native_texture_budget_mb", "384");
   rex::cvar::SetFlagByName("gtav_native_texture_sample_frames", "4");
-  rex::cvar::SetFlagByName("gtav_native_cube_every", "6");
-  rex::cvar::SetFlagByName("gtav_native_record_workers", "1");
+  rex::cvar::SetFlagByName("gtav_native_cube_every", "2");
+  rex::cvar::SetFlagByName("gtav_native_record_workers", "2");
   rex::cvar::SetFlagByName("gtav_native_max_anisotropy", "8");
   rex::cvar::SetFlagByName("gtav_native_fsr", "1");
   SaveSettings();
@@ -388,23 +392,71 @@ void Build(uint32_t fps, double frame_ms) {
       }
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Live TU27 world LOD / draw-distance override via CLodScale (0x83B4F650).\n"
-                          "1.00x = Xbox 360 default; lower boosts FPS & cuts CPU load, higher reduces pop-in.");
+                          "1.00x = Xbox 360 default; lower boosts FPS & cuts CPU load, higher extends distant LOD.");
+    }
+    {
+      float dlod = float(std::clamp(std::atof(rex::cvar::GetFlagByName("gtav_detail_lod_scale").c_str()), 0.5, 2.5));
+      if (ImGui::SliderFloat(wide("Object detail LOD (pop-in)", 260.0f), &dlod, 0.5f, 2.5f, "%.2fx")) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", dlod);
+        rex::cvar::SetFlagByName("gtav_detail_lod_scale", buf);
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Live TU27 CLodScale+52 and +56..+80 category LOD multiplier (capped <= 2.50x).\n"
+                          "Keep World LOD at 1.00x and raise this (1.50-2.50x) to reduce pop-in safely\n"
+                          "without overflowing the guest render-phase visibility bucket.");
     }
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900",
                                    "1920x1080",        "2240x1260",       "2560x1440"};
     render_scale("Resolution / anti-aliasing", kScales, kNames, 6, 260.0f);
     {
-      int msaa = std::atoi(rex::cvar::GetFlagByName("gtav_native_msaa").c_str());
-      msaa = std::clamp(msaa, 0, 2);
-      const char* msaa_names[] = {"Off (game default)", "2x MSAA (experimental)", "4x MSAA (experimental)"};
-      if (ImGui::Combo(wide("Native hardware MSAA", 260.0f), &msaa, msaa_names, 3)) {
+      const int cur_msaa = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_msaa").c_str()), 0, 2);
+      const bool cur_fxaa = GetBool("gtav_native_fxaa");
+      const bool cur_taa = std::atoi(rex::cvar::GetFlagByName("gtav_native_taa").c_str()) > 0;
+      int aa = 0;
+      if (cur_msaa == 1 && cur_taa) aa = 6;
+      else if (cur_msaa == 1 && cur_fxaa) aa = 5;
+      else if (cur_msaa == 2) aa = 4;
+      else if (cur_msaa == 1) aa = 3;
+      else if (cur_taa) aa = 2;
+      else if (cur_fxaa) aa = 1;
+      const char* aa_names[] = {"Off",     "FXAA (live)",       "TAA (live)",
+                                "MSAA 2x", "MSAA 4x",           "MSAA 2x + FXAA",
+                                "MSAA 2x + TAA"};
+      if (ImGui::Combo(wide("Anti-aliasing", 260.0f), &aa, aa_names, 7)) {
+        int msaa = 0, taa = 0;
+        bool fxaa = false;
+        if (aa == 1) fxaa = true;
+        else if (aa == 2) taa = 1;
+        else if (aa == 3) msaa = 1;
+        else if (aa == 4) msaa = 2;
+        else if (aa == 5) { msaa = 1; fxaa = true; }
+        else if (aa == 6) { msaa = 1; taa = 1; }
         rex::cvar::SetFlagByName("gtav_native_msaa", std::to_string(msaa));
+        SetBool("gtav_native_fxaa", fxaa);
+        rex::cvar::SetFlagByName("gtav_native_taa", std::to_string(taa));
         changed = true;
       }
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Promotes full-width color & depth render targets to hardware MSAA (next start).\n"
-                          "Works with Resolution scaling (e.g. 960x540 + 2x MSAA cuts Iris Xe load ~44%%).");
+        ImGui::SetTooltip("Unified anti-aliasing selector:\n"
+                          "- FXAA (live): single-pass edge-tracing AA (clean, zero ghosting).\n"
+                          "- TAA (live): MJP 9-tap Catmull-Rom + Karis YCoCg temporal AA.\n"
+                          "- MSAA 2x/4x (next start): hardware multisampling (pair with FXAA or TAA).\n"
+                          "AMD FidelityFX CAS sharpness slider below applies once at the end.");
+    }
+    {
+      float sharp = float(std::clamp(std::atof(rex::cvar::GetFlagByName("gtav_native_sharpness").c_str()), 0.0, 1.0));
+      if (ImGui::SliderFloat(wide("Sharpness (AMD CAS)", 260.0f), &sharp, 0.0f, 1.0f, "%.2f")) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", sharp);
+        rex::cvar::SetFlagByName("gtav_native_sharpness", buf);
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Single-pass AMD FidelityFX CAS sharpening on the final swapchain blit (live).\n"
+                          "0.00 = untouched; ~0.70 = crisp 1080p-like clarity.");
     }
     {
       int fsr = std::atoi(rex::cvar::GetFlagByName("gtav_native_fsr").c_str());

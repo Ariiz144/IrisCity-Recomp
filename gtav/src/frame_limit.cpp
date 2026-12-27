@@ -60,6 +60,10 @@ REXCVAR_DEFINE_BOOL(gtav_no_power_throttling, true, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_lod_scale, 1.0, "GTAV",
                       "World LOD / draw-distance scale (live, 0.5-2.0): writes TU27's OVERRIDE_LODSCALE_THIS_FRAME "
                       "global (CLodScale at 0x83B4F650)");
+REXCVAR_DEFINE_DOUBLE(gtav_detail_lod_scale, 1.0, "GTAV",
+                      "Object detail LOD switch distance scale (live, 0.5-2.5): writes TU27's CLodScale+52 "
+                      "and +56..+80 category multipliers (combined effective scale capped at 2.5x to prevent "
+                      "overflowing the guest render-phase visibility bucket sub_82710F08)");
 
 namespace {
 
@@ -76,10 +80,18 @@ void Store32(uint8_t* base, uint32_t addr, int32_t value) {
   p[3] = uint8_t(value);
 }
 
-// TU27 CLodScale singleton (verified from GET_LODSCALE sub_82CF1510 and OVERRIDE_LODSCALE_THIS_FRAME sub_827DB5C0).
-constexpr uint32_t kLodScaleOverride = 0x83B4F650 + 0x0C;  // 0x83B4F65C: BE float override
-constexpr uint32_t kLodScaleFlags = 0x83B4F650 + 0x54;     // 0x83B4F6A4: bit 0x80 enables override for this frame
-constexpr uint32_t kLodScaleCurrent = 0x83B4F680;          // 0x83B4F680: BE float current world LOD scale
+// TU27 CLodScale singleton (verified from GET_LODSCALE sub_82CF1510, OVERRIDE_LODSCALE_THIS_FRAME
+// sub_827DB5C0, and CLodScale::Update sub_827FDC80).
+constexpr uint32_t kLodScaleBase = 0x83B4F650;
+constexpr uint32_t kLodScaleGlobal = kLodScaleBase + 0x00;     // 0x83B4F650: base global scale
+constexpr uint32_t kLodScaleCutscene = kLodScaleBase + 0x04;   // 0x83B4F654: cutscene/interior scale
+constexpr uint32_t kLodScaleOverride = kLodScaleBase + 0x0C;   // 0x83B4F65C: BE float override
+constexpr uint32_t kLodScaleBaseCats = kLodScaleBase + 0x10;   // 0x83B4F660..0x83B4F67C: 7 base cats + +44
+constexpr uint32_t kLodScaleCurrent = kLodScaleBase + 0x30;    // 0x83B4F680: BE float root world LOD scale
+constexpr uint32_t kLodScaleDetail = kLodScaleBase + 0x34;     // 0x83B4F684: BE float render-thread LOD scale
+constexpr uint32_t kLodScaleScaledCats = kLodScaleBase + 0x38; // 0x83B4F688..0x83B4F6A0: 7 scaled category floats
+constexpr uint32_t kLodScaleFlags = kLodScaleBase + 0x54;      // 0x83B4F6A4: bit 0x80 enables override
+constexpr uint32_t kLodScaleRenderGlobal = 0x83916D48;         // written by sub_827E9E90 from root scale
 
 // TU27 pause menu active/restarting flags (verified from IS_PAUSE_MENU_ACTIVE sub_82265E60 and sub_8223A798).
 constexpr uint32_t kPauseMenuActive = 0x839F64F1;
@@ -116,6 +128,20 @@ void ApplyLodAndPauseState(uint8_t* base) {
     REXLOG_INFO("[gtav] lod scale override cleared (game default)");
     logged_active = false;
     last_requested = 1.0f;
+  }
+  static bool logged_detail = false;
+  static float last_detail = 1.0f;
+  const float detail = float(std::clamp(REXCVAR_GET(gtav_detail_lod_scale), 0.5, 2.5));
+  if (std::fabs(detail - 1.0f) > 0.001f) {
+    if (!logged_detail || std::fabs(detail - last_detail) > 0.01f) {
+      REXLOG_INFO("[gtav] detail lod scale override {:.2f}x (CLodScale+52/+56..+80, capped <= 2.50x)", detail);
+      logged_detail = true;
+      last_detail = detail;
+    }
+  } else if (logged_detail) {
+    REXLOG_INFO("[gtav] detail lod scale override cleared (game default)");
+    logged_detail = false;
+    last_detail = 1.0f;
   }
   const bool paused = base[kPauseMenuActive] != 0 && base[kPauseMenuExiting] == 0;
   gtav::native::menu::SetGamePaused(paused);
@@ -351,4 +377,50 @@ REX_HOOK_RAW(sub_8352BEC8) {
   const ClockSnapshot before = SnapshotClocks(base);
   __imp__sub_8352BEC8(ctx, base);
   CarryClocks(base, before);
+}
+
+// TU27 CLodScale::Update (called once/frame from sub_82833648).
+// Computes root scale (+48), all 7 scaled category LOD multipliers (+56..+80 = [+16..+40] * root),
+// and copies root scale to g_LodScale (0x83916D48). Applying gtav_detail_lod_scale to +56..+80
+// (and +52 in sub_82ED20B0) scales object/entity/prop/building LOD thresholds independently of
+// the root world draw-distance override.
+REX_EXTERN(__imp__sub_827FDC80);
+REX_HOOK_RAW(sub_827FDC80) {
+  __imp__sub_827FDC80(ctx, base);
+  static bool dumped = false;
+  if (!dumped) {
+    dumped = true;
+    REXLOG_INFO(
+        "[gtav] CLodScale defaults: +0={:.2f} +4={:.2f} baseCats=[{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}] "
+        "+44={:.2f} | root+48={:.2f} detail+52={:.2f} render={:.2f} "
+        "scaledCats=[{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}]",
+        LoadFloatBE(base, kLodScaleGlobal), LoadFloatBE(base, kLodScaleCutscene),
+        LoadFloatBE(base, kLodScaleBaseCats + 0), LoadFloatBE(base, kLodScaleBaseCats + 4),
+        LoadFloatBE(base, kLodScaleBaseCats + 8), LoadFloatBE(base, kLodScaleBaseCats + 12),
+        LoadFloatBE(base, kLodScaleBaseCats + 16), LoadFloatBE(base, kLodScaleBaseCats + 20),
+        LoadFloatBE(base, kLodScaleBaseCats + 24), LoadFloatBE(base, kLodScaleBaseCats + 28),
+        LoadFloatBE(base, kLodScaleCurrent), LoadFloatBE(base, kLodScaleDetail),
+        LoadFloatBE(base, kLodScaleRenderGlobal), LoadFloatBE(base, kLodScaleScaledCats + 0),
+        LoadFloatBE(base, kLodScaleScaledCats + 4), LoadFloatBE(base, kLodScaleScaledCats + 8),
+        LoadFloatBE(base, kLodScaleScaledCats + 12), LoadFloatBE(base, kLodScaleScaledCats + 16),
+        LoadFloatBE(base, kLodScaleScaledCats + 20), LoadFloatBE(base, kLodScaleScaledCats + 24));
+  }
+  const float detail = float(std::clamp(REXCVAR_GET(gtav_detail_lod_scale), 0.5, 2.5));
+  if (std::fabs(detail - 1.0f) > 0.001f) {
+    constexpr float kMaxEffectiveLod = 2.50f;  // prevents sub_82710F08 bucket overflow (~8k draws)
+    for (uint32_t i = 0; i < 7; i++) {
+      const uint32_t addr = kLodScaleScaledCats + i * 4;
+      StoreFloatBE(base, addr, std::min(LoadFloatBE(base, addr) * detail, kMaxEffectiveLod));
+    }
+  }
+}
+
+// TU27 render-thread draw-list scene setter: overwrites CLodScale+52 (0x83B4F684) from
+// drawListData+1652 (which sub_82ED62B0 copied from CLodScale+48). Re-apply gtav_detail_lod_scale
+// right after it so sub_827E9940, sub_827E9A40, and sub_826D6A30 pick it up independently.
+REX_EXTERN(__imp__sub_82ED20B0);
+REX_HOOK_RAW(sub_82ED20B0) {
+  __imp__sub_82ED20B0(ctx, base);
+  const float detail = float(std::clamp(REXCVAR_GET(gtav_detail_lod_scale), 0.5, 2.5));
+  if (std::fabs(detail - 1.0f) > 0.001f) StoreFloatBE(base, kLodScaleDetail, detail);
 }

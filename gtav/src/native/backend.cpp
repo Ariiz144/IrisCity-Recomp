@@ -125,6 +125,12 @@ REXCVAR_DEFINE_INT32(gtav_native_msaa, 0, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_fsr, 0, "GTAV",
                      "Post-process FSR 1 EASU/RCAS upscaling & sharpening on present (live): "
                      "0 = off, 1 = quality (0.55), 2 = sharp (0.85)");
+REXCVAR_DEFINE_INT32(gtav_native_taa, 0, "GTAV",
+                     "Phase E pure temporal anti-aliasing (live): 0 = off, 1 = on");
+REXCVAR_DEFINE_BOOL(gtav_native_fxaa, false, "GTAV",
+                    "Standalone single-pass FXAA 3.11 edge-tracing anti-aliasing (live)");
+REXCVAR_DEFINE_DOUBLE(gtav_native_sharpness, 0.70, "GTAV",
+                      "Final-pass AMD FidelityFX CAS sharpening strength (live, 0.0-1.0); applied once on swapchain blit");
 REXCVAR_DEFINE_BOOL(gtav_native_force_anisotropy, false, "GTAV",
                     "Boost mipmapped repeating color samplers up to gtav_native_max_anisotropy (live)");
 REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
@@ -2438,8 +2444,36 @@ struct Backend::Impl {
   // gtav_native_rect_gs is live (re-read every frame, for same-run comparisons): pipelines made
   // under the other value than the one the run started with get keys of their own (PipelineKey).
   bool rect_gs_capable = false, rect_gs_start = true;
-  std::unique_ptr<RenderShader> blit_vs, blit_ps, fsr_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps,
+  std::unique_ptr<RenderShader> blit_vs, blit_ps, fsr_ps, fxaa_ps, taa_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps,
       depth_msaa_ps, depth_pack_msaa_ps, alpha_ps;
+  std::unique_ptr<RenderPipeline> fxaa_pipeline;
+  std::unique_ptr<RenderTexture> fxaa_tex;
+  std::unique_ptr<RenderTextureView> fxaa_view;
+  std::unique_ptr<RenderFramebuffer> fxaa_fb;
+  uint32_t fxaa_desc = 0, fxaa_w = 0, fxaa_h = 0;
+  std::unique_ptr<RenderPipelineLayout> taa_layout;
+  std::unique_ptr<RenderPipeline> taa_pipeline;
+  std::unique_ptr<RenderTexture> taa_tex[2];
+  std::unique_ptr<RenderTextureView> taa_view[2];
+  std::unique_ptr<RenderFramebuffer> taa_fb[2];
+  uint32_t taa_desc[2] = {};
+  uint32_t taa_w = 0, taa_h = 0;
+  uint32_t taa_idx = 0;
+  bool taa_valid = false;
+  uint32_t last_front_w = 0, last_front_h = 0;
+  uint32_t scene_depth_desc = 0, scene_depth_w = 0, scene_depth_h = 0;
+  // Phase E2 native engine-hooked TAA state (TU27 vs_consts: c00..03=gWorld, c08..11=gWorldViewProj, c15=camPos).
+  bool taa_active = false;
+  bool taa_got_vp = false;
+  bool taa_has_prev_vp = false;
+  uint32_t taa_phase = 0;
+  float taa_jx = 0.0f, taa_jy = 0.0f;
+  double taa_curr_vp[16] = {};
+  double taa_prev_vp[16] = {};
+  float taa_curr_cam[3] = {};
+  float taa_prev_cam[3] = {};
+  float taa_curr_to_prev_vp[16] = {};
+  uint32_t taa_jitter_draws = 0;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
   std::unique_ptr<RenderPipeline> depth_pack_msaa_pipeline;
@@ -2634,7 +2668,9 @@ struct Backend::Impl {
               bool allow_fsr = true) {
     InvalidateDrawState();
     const int fsr_mode = (!alpha_view && allow_fsr) ? std::clamp(REXCVAR_GET(gtav_native_fsr), 0, 2) : 0;
-    const bool use_fsr = (fsr_mode > 0) && fsr_ps != nullptr;
+    const float slider_sharp = float(std::clamp(REXCVAR_GET(gtav_native_sharpness), 0.0, 1.0));
+    const float effective_sharp = slider_sharp;
+    const bool use_fsr = (!alpha_view && allow_fsr && effective_sharp > 0.005f) && fsr_ps != nullptr;
     const uint32_t key = uint32_t(format) | (alpha_view ? 0x10000u : 0u) | (use_fsr ? 0x40000u : 0u);
     auto& pipeline = blit_pipelines[key];
     if (!pipeline) {
@@ -2658,13 +2694,223 @@ struct Backend::Impl {
         uint32_t tex, samp;
         int32_t pad0, pad1;
         float sharpness;
-      } push{descriptor, blit_sampler, 0, 0, fsr_mode == 2 ? 0.85f : 0.55f};
+      } push{descriptor, blit_sampler, 0, 0, effective_sharp};
       list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
     } else {
       uint32_t push[2] = {descriptor, blit_sampler};
       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     }
     list->drawInstanced(3, 1, 0, 0);
+  }
+
+  static bool Invert4x4(const double m[16], double out[16]) {
+    double aug[4][8];
+    for (int r = 0; r < 4; r++) {
+      for (int c = 0; c < 4; c++) {
+        aug[r][c] = m[r * 4 + c];
+        aug[r][c + 4] = (r == c) ? 1.0 : 0.0;
+      }
+    }
+    for (int col = 0; col < 4; col++) {
+      int pivot = col;
+      double best = std::fabs(aug[col][col]);
+      for (int r = col + 1; r < 4; r++) {
+        const double v = std::fabs(aug[r][col]);
+        if (v > best) {
+          best = v;
+          pivot = r;
+        }
+      }
+      if (best < 1e-12) return false;
+      if (pivot != col) {
+        for (int c = 0; c < 8; c++) std::swap(aug[col][c], aug[pivot][c]);
+      }
+      const double inv = 1.0 / aug[col][col];
+      for (int c = 0; c < 8; c++) aug[col][c] *= inv;
+      for (int r = 0; r < 4; r++) {
+        if (r == col) continue;
+        const double f = aug[r][col];
+        for (int c = 0; c < 8; c++) aug[r][c] -= f * aug[col][c];
+      }
+    }
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 4; c++) out[r * 4 + c] = aug[r][c + 4];
+    return true;
+  }
+
+  static void Mul4x4(const double a[16], const double b[16], double out[16]) {
+    for (int r = 0; r < 4; r++) {
+      for (int c = 0; c < 4; c++) {
+        double s = 0.0;
+        for (int k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + c];
+        out[r * 4 + c] = s;
+      }
+    }
+  }
+
+  static float ReadBeFloat(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    v = __builtin_bswap32(v);
+    float f;
+    std::memcpy(&f, &v, 4);
+    return f;
+  }
+
+  uint32_t ApplyTaa(RenderCommandList* list, uint32_t front_descriptor) {
+    const bool use_fxaa = REXCVAR_GET(gtav_native_fxaa) && fxaa_ps != nullptr;
+    const bool use_taa = REXCVAR_GET(gtav_native_taa) > 0 && taa_ps && taa_layout && taa_got_vp && scene_depth_desc;
+    if (!front_descriptor || !last_front_w || !last_front_h) {
+      taa_valid = false;
+      taa_has_prev_vp = false;
+      return front_descriptor;
+    }
+    const uint32_t w = last_front_w, h = last_front_h;
+    uint32_t current = front_descriptor;
+
+    // Pure TAA first (never fed FXAA-blurred history).
+    if (use_taa) {
+      InvalidateDrawState();
+      constexpr RenderFormat kTaaFmt = RenderFormat::R16G16B16A16_FLOAT;
+      if (!taa_pipeline) {
+        RenderGraphicsPipelineDesc desc;
+        desc.pipelineLayout = taa_layout.get();
+        desc.vertexShader = blit_vs.get();
+        desc.pixelShader = taa_ps.get();
+        desc.renderTargetCount = 1;
+        desc.renderTargetFormat[0] = kTaaFmt;
+        desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        taa_pipeline = device->createGraphicsPipeline(desc);
+      }
+      if (taa_pipeline) {
+        if (taa_w != w || taa_h != h || !taa_tex[0] || !taa_tex[1]) {
+          for (int i = 0; i < 2; i++) {
+            taa_tex[i] = device->createTexture(RenderTextureDesc::ColorTarget(w, h, kTaaFmt));
+            RenderTextureViewDesc vd = RenderTextureViewDesc::Texture2D(kTaaFmt);
+            vd.arraySize = 1;
+            taa_view[i] = taa_tex[i]->createTextureView(vd);
+            const RenderTexture* color = taa_tex[i].get();
+            RenderFramebufferDesc fb(&color, 1);
+            fb.colorDiscard = true;
+            taa_fb[i] = device->createFramebuffer(fb);
+            if (!taa_desc[i]) taa_desc[i] = AllocDescriptor();
+            texture_set->setTexture(taa_desc[i], taa_tex[i].get(), RenderTextureLayout::SHADER_READ, taa_view[i].get());
+          }
+          taa_w = w;
+          taa_h = h;
+          taa_valid = false;
+          taa_has_prev_vp = false;
+          taa_idx = 0;
+        }
+        bool reproj_ok = false;
+        if (taa_has_prev_vp) {
+          const float dx = taa_curr_cam[0] - taa_prev_cam[0];
+          const float dy = taa_curr_cam[1] - taa_prev_cam[1];
+          const float dz = taa_curr_cam[2] - taa_prev_cam[2];
+          const float jump_sq = dx * dx + dy * dy + dz * dz;
+          double inv_curr[16], c2p[16];
+          if (jump_sq < 225.0f && Invert4x4(taa_curr_vp, inv_curr)) {
+            Mul4x4(inv_curr, taa_prev_vp, c2p);
+            for (int i = 0; i < 16; i++) taa_curr_to_prev_vp[i] = float(c2p[i]);
+            reproj_ok = true;
+          } else {
+            taa_valid = false;
+          }
+        }
+        const uint32_t prev = taa_idx;
+        const uint32_t curr = prev ^ 1u;
+        Transition(list, taa_tex[curr].get(), RenderTextureLayout::COLOR_WRITE);
+        list->setFramebuffer(taa_fb[curr].get());
+        bound_fb = nullptr;
+        list->setViewports(RenderViewport(0, 0, float(w), float(h)));
+        list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+        list->setGraphicsPipelineLayout(taa_layout.get());
+        list->setPipeline(taa_pipeline.get());
+        list->setGraphicsDescriptorSet(texture_set.get(), 0);
+        list->setGraphicsDescriptorSet(texture_set.get(), 1);
+        list->setGraphicsDescriptorSet(texture_set.get(), 2);
+        list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+        struct TaaPush {
+          uint32_t curr_idx, hist_idx, depth_idx, samp_idx;
+          float feedback, sharpness;
+          uint32_t flags, pad;
+          float curr_to_prev_vp[16];
+        } push{};
+        push.curr_idx = current;
+        push.hist_idx = taa_desc[prev];
+        push.depth_idx = scene_depth_desc;
+        push.samp_idx = blit_sampler;
+        push.feedback = 0.65f;  // balanced for unjittered input: suppresses shimmer without smearing
+        push.sharpness = 0.0f;
+        push.flags = ((taa_valid && reproj_ok) ? 1u : 0u) | (reproj_ok ? 2u : 0u);
+        if (reproj_ok) {
+          std::memcpy(push.curr_to_prev_vp, taa_curr_to_prev_vp, sizeof(push.curr_to_prev_vp));
+        } else {
+          push.curr_to_prev_vp[0] = push.curr_to_prev_vp[5] = push.curr_to_prev_vp[10] = push.curr_to_prev_vp[15] = 1.0f;
+        }
+        list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+        list->drawInstanced(3, 1, 0, 0);
+        Transition(list, taa_tex[curr].get(), RenderTextureLayout::SHADER_READ);
+        std::memcpy(taa_prev_vp, taa_curr_vp, sizeof(taa_prev_vp));
+        std::memcpy(taa_prev_cam, taa_curr_cam, sizeof(taa_prev_cam));
+        taa_has_prev_vp = true;
+        taa_idx = curr;
+        taa_valid = true;
+        current = taa_desc[curr];
+      }
+    } else {
+      taa_valid = false;
+      taa_has_prev_vp = false;
+    }
+
+    // Standalone single-pass FXAA 3.11 (strictly outside TAA history, before final AMD CAS).
+    if (use_fxaa) {
+      InvalidateDrawState();
+      constexpr RenderFormat kFxaaFmt = RenderFormat::R8G8B8A8_UNORM;
+      if (!fxaa_pipeline) {
+        RenderGraphicsPipelineDesc desc;
+        desc.pipelineLayout = layout.get();
+        desc.vertexShader = blit_vs.get();
+        desc.pixelShader = fxaa_ps.get();
+        desc.renderTargetCount = 1;
+        desc.renderTargetFormat[0] = kFxaaFmt;
+        desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+        fxaa_pipeline = device->createGraphicsPipeline(desc);
+      }
+      if (fxaa_pipeline) {
+        if (fxaa_w != w || fxaa_h != h || !fxaa_tex) {
+          fxaa_tex = device->createTexture(RenderTextureDesc::ColorTarget(w, h, kFxaaFmt));
+          RenderTextureViewDesc vd = RenderTextureViewDesc::Texture2D(kFxaaFmt);
+          vd.arraySize = 1;
+          fxaa_view = fxaa_tex->createTextureView(vd);
+          const RenderTexture* color = fxaa_tex.get();
+          RenderFramebufferDesc fb(&color, 1);
+          fb.colorDiscard = true;
+          fxaa_fb = device->createFramebuffer(fb);
+          if (!fxaa_desc) fxaa_desc = AllocDescriptor();
+          texture_set->setTexture(fxaa_desc, fxaa_tex.get(), RenderTextureLayout::SHADER_READ, fxaa_view.get());
+          fxaa_w = w;
+          fxaa_h = h;
+        }
+        Transition(list, fxaa_tex.get(), RenderTextureLayout::COLOR_WRITE);
+        list->setFramebuffer(fxaa_fb.get());
+        bound_fb = nullptr;
+        list->setViewports(RenderViewport(0, 0, float(w), float(h)));
+        list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+        list->setGraphicsPipelineLayout(layout.get());
+        list->setPipeline(fxaa_pipeline.get());
+        list->setGraphicsDescriptorSet(texture_set.get(), 0);
+        list->setGraphicsDescriptorSet(texture_set.get(), 1);
+        list->setGraphicsDescriptorSet(texture_set.get(), 2);
+        list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+        uint32_t push[2] = {current, blit_sampler};
+        list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+        list->drawInstanced(3, 1, 0, 0);
+        Transition(list, fxaa_tex.get(), RenderTextureLayout::SHADER_READ);
+        current = fxaa_desc;
+      }
+    }
+    return current;
   }
 
   // FPS counter (PSDigits) over the bound framebuffer, top-left corner at (x, y).
@@ -2959,7 +3205,7 @@ struct Backend::Impl {
   }
 
   void TileAlias(uint32_t base, uint32_t format, uint32_t pitch, RenderTarget* t) {
-    if (!tile_split || !grow_list || t->msaa || Is64bpp(format) || tile_alias_done.count(t)) return;
+    if (!tile_split || !grow_list || Is64bpp(format) || tile_alias_done.count(t)) return;
     auto self = tile_resolves.find(base);
     if (self == tile_resolves.end() || self->second.target != t || !self->second.bottom) return;
     // 32-bpp EDRAM tiles are 80x16 samples; tile_split rows further on starts the other surface.
@@ -2967,7 +3213,7 @@ struct Backend::Impl {
     auto o = tile_resolves.find(other);
     if (o == tile_resolves.end() || !o->second.top || o->second.bottom || o->second.pitch != pitch) return;
     RenderTarget* src = o->second.target;
-    if (src == t || src->msaa || src->format != t->format || Is64bpp(o->second.format) || src->scale != t->scale) return;
+    if (src == t || src->msaa != t->msaa || src->format != t->format || Is64bpp(o->second.format) || src->scale != t->scale) return;
     uint32_t rows = std::min(src->height, t->height);
     if (rows <= tile_split) return;
     tile_alias_done.insert(t);
@@ -3441,6 +3687,24 @@ struct Backend::Impl {
     lb.end();
     layout = lb.create(device);
     if (!texture_set || !sampler_set || !layout) return false;
+    {
+      RenderDescriptorSetBuilder tset;
+      tset.begin();
+      tset.addTexture(0, kTextureDescriptors);
+      tset.end(true, kTextureDescriptors);
+      RenderPipelineLayoutBuilder tlb;
+      tlb.begin(false, true);
+      tlb.addDescriptorSet(tset);
+      tlb.addDescriptorSet(tset);
+      tlb.addDescriptorSet(tset);
+      tset.begin();
+      tset.addSampler(0, kSamplerDescriptors);
+      tset.end(true, kSamplerDescriptors);
+      tlb.addDescriptorSet(tset);
+      tlb.addPushConstant(0, 4, 96, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      tlb.end();
+      taa_layout = tlb.create(device);
+    }
 
     for (int i = 0; i < 3; i++) {
       RenderTextureDesc desc;
@@ -3475,6 +3739,8 @@ struct Backend::Impl {
     blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
     blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
     fsr_ps = device->createShader(g_native_fsr_ps, sizeof(g_native_fsr_ps), "PSFsr", RenderShaderFormat::SPIRV);
+    fxaa_ps = device->createShader(g_native_fxaa_ps, sizeof(g_native_fxaa_ps), "PSFxaa", RenderShaderFormat::SPIRV);
+    taa_ps = device->createShader(g_native_taa_ps, sizeof(g_native_taa_ps), "PSTaa", RenderShaderFormat::SPIRV);
     rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
                                        RenderShaderFormat::SPIRV);
     // Metal (MoltenVK) has no geometry shaders: rect lists are expanded on the CPU instead.
@@ -4917,6 +5183,7 @@ struct Backend::Impl {
     const ConstantUse* use = nullptr;
     UploadAllocation gpu{};
     bool valid = false;
+    bool jittered = false;
   };
   // The shared block (texture/sampler slots, booleans, alpha threshold) is the same for most
   // consecutive draws: reuse the previous draw's upload when the active prefix matches (768 bytes
@@ -5097,6 +5364,7 @@ struct Backend::Impl {
     bool has_depth = false;
     bool indirect = false;  // the vertex shader fetches by a computed index (indirect_fetch_shaders)
     bool rect_cpu = false;
+    bool taa_jitter = false;  // main-scene 3D perspective draw: inject Halton(2,3) jitter into c08..c11
     // rect_cpu: the site's draws of one frame read the same guest vertices (not inline, not a
     // snapshot, not indexed), so the first one's expansion serves the others. GTA's tiled lighting
     // draws the same 3,600 rects with 8 shader pairs every frame.
@@ -5979,6 +6247,43 @@ struct Backend::Impl {
     rec.decl = &decl;
     rec.slots = slots;
     rec.rect_cpu = rect_cpu;
+    rec.taa_jitter = false;
+    if (taa_active && count > 0 && depth && color[0]->width == 1280 && color[0]->height >= 720 &&
+        d.primitive != 13 && d.primitive != 8 && d.count >= 12 && d.vs_consts && d.vs_const_count >= 16) {
+      const uint8_t* vp_src = f.At(d.vs_consts);
+      const float c03w = ReadBeFloat(vp_src + 3 * 16 + 12);
+      const float c15w = ReadBeFloat(vp_src + 15 * 16 + 12);
+      const float c08w = ReadBeFloat(vp_src + 8 * 16 + 12);
+      const float c09w = ReadBeFloat(vp_src + 9 * 16 + 12);
+      const float c10w = ReadBeFloat(vp_src + 10 * 16 + 12);
+      const float col3_len2 = c08w * c08w + c09w * c09w + c10w * c10w;
+      const float c12x = ReadBeFloat(vp_src + 12 * 16 + 0);
+      const float c12y = ReadBeFloat(vp_src + 12 * 16 + 4);
+      const float c12z = ReadBeFloat(vp_src + 12 * 16 + 8);
+      const float view_r0_len2 = c12x * c12x + c12y * c12y + c12z * c12z;
+      if (std::fabs(c03w - 1.0f) < 0.02f && std::fabs(c15w - 1.0f) < 0.02f &&
+          col3_len2 > 0.05f && col3_len2 < 25.0f &&
+          view_r0_len2 > 0.85f && view_r0_len2 < 1.15f) {
+        // Note: partial c08..c11 jitter only matched ~28-266 of ~3000 draws and caused jittered
+        // meshes to shake against unjittered ones. Keep VP extraction exact for reversed-Z
+        // depth-reprojected TAA without partial per-draw jitter mismatch.
+        rec.taa_jitter = false;
+        if (!taa_got_vp && col3_len2 > 0.80f && col3_len2 < 1.20f) {
+          double W[16], WVP[16], invW[16];
+          for (int i = 0; i < 16; i++) {
+            W[i] = double(ReadBeFloat(vp_src + i * 4));
+            WVP[i] = double(ReadBeFloat(vp_src + 8 * 16 + i * 4));
+          }
+          if (Invert4x4(W, invW)) {
+            Mul4x4(invW, WVP, taa_curr_vp);
+            taa_curr_cam[0] = ReadBeFloat(vp_src + 15 * 16 + 0);
+            taa_curr_cam[1] = ReadBeFloat(vp_src + 15 * 16 + 4);
+            taa_curr_cam[2] = ReadBeFloat(vp_src + 15 * 16 + 8);
+            taa_got_vp = true;
+          }
+        }
+      }
+    }
     prof.Mark(prof.submit);
     return true;
   }
@@ -6012,9 +6317,10 @@ struct Backend::Impl {
   // reads (`use`, all when null) are swapped; Phase D sizes desktop uploads to the shader's
   // highest used register (`max_reg * 16`, 256-B aligned).
   GTAV_SWAP16_TARGET UploadAllocation ConstantUpload(RecordContext& rc, const uint8_t* src, uint32_t offset,
-                                                    const ConstantUse* use, LastConstants& last) {
+                                                    const ConstantUse* use, LastConstants& last,
+                                                    bool jitter_vp = false) {
     if (!offset || (use && use->runs.empty())) return UploadAllocation{};
-    if (last.valid && last.offset == offset && (last.use == use || !last.use)) {
+    if (last.valid && last.offset == offset && (last.use == use || !last.use) && last.jittered == jitter_vp) {
       rc.const_hits++;
       return last.gpu;
     }
@@ -6033,10 +6339,20 @@ struct Backend::Impl {
       for (const auto& r : use->runs) run(r.first, r.count);
     else
       run(0, 256);
+    if (jitter_vp && alloc_bytes >= 12 * 16) {
+      // Exact sub-pixel Halton(2,3) NDC shift on gWorldViewProj (c08..c11, row-major):
+      // clip'.x = clip.x + jx * clip.w, clip'.y = clip.y + jy * clip.w (never mutates guest memory).
+      for (int row = 0; row < 4; row++) {
+        float* r = reinterpret_cast<float*>(a.cpu + (8 + row) * 16);
+        r[0] += taa_jx * r[3];
+        r[1] += taa_jy * r[3];
+      }
+    }
     last.offset = offset;
     last.use = use;
     last.gpu = a;
     last.valid = true;
+    last.jittered = jitter_vp;
     return a;
   }
 
@@ -6330,8 +6646,8 @@ struct Backend::Impl {
     const DrawCommand& d = *rec.d;
     // Constants: VS/PS float constants (byte-swapped), then the shared block: the record's slots
     // and register words, zeros, the indirect fetch records.
-    UploadAllocation vsc = ConstantUpload(rc, f.At(d.vs_consts), d.vs_consts, d.vs_use, rc.last_vs),
-                     psc = ConstantUpload(rc, f.At(d.ps_consts), d.ps_consts, d.ps_use, rc.last_ps);
+    UploadAllocation vsc = ConstantUpload(rc, f.At(d.vs_consts), d.vs_consts, d.vs_use, rc.last_vs, rec.taa_jitter),
+                     psc = ConstantUpload(rc, f.At(d.ps_consts), d.ps_consts, d.ps_use, rc.last_ps, false);
     // Runs of draws share a slot block (the same fetch constants: DrawFront hands out one block for
     // them) and the register words: then the shared block is the last draw's, without building it.
     const bool const_reuse = REXCVAR_GET(gtav_native_const_reuse);
@@ -7749,6 +8065,11 @@ struct Backend::Impl {
       texture_set->setTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
       dst.cube_faces = 0;
     }
+    if (depth_resolve && dw >= 1200 && dh >= 700 && dw > dh) {
+      scene_depth_desc = dst.descriptor;
+      scene_depth_w = dw;
+      scene_depth_h = dh;
+    }
     if (cube && rc.dest_level == 0) dst.cube_faces |= 1u << rc.dest_face;  // (MarkCubeSkips)
     if (rc.has_rect && rc.has_point) {
       if (!depth_resolve) {
@@ -8273,6 +8594,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();
   s.pipeline_warmer.Tick();
+  if (s.taa_active && f.index % 150 == 0)
+    REXLOG_INFO("[taa] frame {}: jitter_draws={} vp={} depth={} ({}x{}) phase={} jit=({:.4f},{:.4f})", f.index,
+                s.taa_jitter_draws, s.taa_got_vp ? 1 : 0, s.scene_depth_desc, s.scene_depth_w, s.scene_depth_h,
+                s.taa_phase, s.taa_jx, s.taa_jy);
   if (f.index % 150 == 0)
     REXLOG_INFO("[native] replay frame {}: {} drawn, {} skipped, {} new pipelines ({} total), {} texture uploads, "
                 "{} targets, {} resolve targets, descriptors {} used / {} free, {} textures cached",
@@ -8305,6 +8630,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     if (lost)
       REXLOG_INFO("[native] frame {} shown with missing draws ({} so far)", f.index, ++s.shown_with_holes);
     *front_descriptor = r->descriptor;
+    s.last_front_w = Impl::Sz(r->width, r->scale);
+    s.last_front_h = Impl::Sz(r->height, r->scale);
     return r->texture.get();
   }
   return nullptr;
@@ -8314,6 +8641,23 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
 // previous recording state, already parked by EndFrame, is an empty placeholder.
 void Backend::BeginFrame(uint32_t slot) {
   impl_->slot = slot;
+  impl_->scene_depth_desc = 0;
+  impl_->scene_depth_w = impl_->scene_depth_h = 0;
+  impl_->taa_got_vp = false;
+  impl_->taa_jitter_draws = 0;
+  impl_->taa_active = REXCVAR_GET(gtav_native_taa) > 0;
+  if (impl_->taa_active) {
+    // 8-phase Halton(2,3) sequence centered in [-0.5, +0.5] pixels.
+    static constexpr float kHx[8] = {0.0f, -0.25f, 0.25f, -0.375f, 0.125f, -0.125f, 0.375f, -0.4375f};
+    static constexpr float kHy[8] = {-0.166667f, 0.166667f, -0.388889f, -0.055556f, 0.277778f, -0.277778f, 0.055556f, 0.388889f};
+    const uint32_t p = (impl_->taa_phase++) & 7u;
+    const float w = float(impl_->last_front_w ? impl_->last_front_w : 1280u);
+    const float h = float(impl_->last_front_h ? impl_->last_front_h : 720u);
+    impl_->taa_jx = (2.0f * kHx[p]) / w;
+    impl_->taa_jy = (-2.0f * kHy[p]) / h;
+  } else {
+    impl_->taa_jx = impl_->taa_jy = 0.0f;
+  }
   impl_->defer_clears = REXCVAR_GET(gtav_native_defer_clears);
   impl_->use_fetch_resolves = REXCVAR_GET(gtav_native_fetch_resolves);
   impl_->fragment_barriers = REXCVAR_GET(gtav_native_fragment_barriers);
@@ -8497,6 +8841,10 @@ void Backend::DrawCounter(RenderCommandList* list, uint32_t value, int32_t x, in
 
 void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format) {
   impl_->BlitTo(list, descriptor, target_format);
+}
+
+uint32_t Backend::ApplyTaa(RenderCommandList* list, uint32_t front_descriptor) {
+  return impl_->ApplyTaa(list, front_descriptor);
 }
 
 void Backend::WriteDump() {
