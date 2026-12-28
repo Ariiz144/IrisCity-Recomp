@@ -818,7 +818,7 @@ class Renderer {
           // Plume uses Retina pixel dimensions on macOS. The Metal view must use the
           // same density, including after window resizes and fullscreen transitions.
           SDL_WindowFlags window_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
           window_flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
           r->window_ = SDL_CreateWindow(on ? "GTA V" : "GTA V - native renderer (shadow)", 1280, 720,
@@ -1319,6 +1319,8 @@ class Renderer {
         surface_lost_ = true;
         REXLOG_INFO("[native] swap chain lost (resize failed): waiting for a new window surface");
 #endif
+      } else {
+        REXLOG_INFO("[native] swap chain resized: {}x{}", swapchain_->getWidth(), swapchain_->getHeight());
       }
       CreateFramebuffers();
     }
@@ -1681,7 +1683,7 @@ class Renderer {
     }
     last_submit_end_ = submit_end;
     timing_.acquire_sum += ms(acquire_end - main_submit_end);
-    timing_.submit_sum += ms(submit_end - record_end);
+    timing_.submit_sum += ms(main_submit_end - record_end) + ms(submit_end - acquire_end);
     timing_.present_sum += ms(present_end - submit_end);
     if (shot || (backend_ok_ && backend_.Dumping())) {
       // Plume's waitForCommandFence also resets the fence: wait exactly once per submit.

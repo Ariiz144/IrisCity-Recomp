@@ -132,7 +132,11 @@ REXCVAR_DEFINE_BOOL(gtav_native_fxaa, false, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_native_sharpness, 0.70, "GTAV",
                       "Final-pass AMD FidelityFX CAS sharpening strength (live, 0.0-1.0); applied once on swapchain blit");
 REXCVAR_DEFINE_BOOL(gtav_native_force_anisotropy, false, "GTAV",
-                    "Boost mipmapped repeating color samplers up to gtav_native_max_anisotropy (live)");
+                    "Boost mipmapped repeating color samplers up to gtav_native_max_anisotropy and "
+                    "upgrade NEAREST mipmap filtering to trilinear (live)");
+REXCVAR_DEFINE_BOOL(gtav_native_clamp_lod_bias, true, "GTAV",
+                    "Clamp negative sampler mipLODBias to >= 0.0 to prevent road/curb/fence texture "
+                    "shimmering while moving (live)");
 REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
                     "Check cached vertex/index buffers and textures with a full content hash every frame "
                     "(no sampled-hash shortcut for large ones)");
@@ -156,7 +160,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_slot_memo, true, "GTAV",
                     "Native renderer: reuse texture-slot descriptors within a frame (slot and fetch-block memos)");
 REXCVAR_DEFINE_BOOL(gtav_native_const_reuse, true, "GTAV",
                     "Native renderer: reuse the previous draw's shared constant block and skip unchanged push constants");
-REXCVAR_DEFINE_INT32(gtav_native_record_workers, 0, "GTAV",
+#if defined(__linux__) && !defined(__ANDROID__)
+#define GTAV_RECORD_WORKERS_DEFAULT 2
+#else
+#define GTAV_RECORD_WORKERS_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_record_workers, GTAV_RECORD_WORKERS_DEFAULT, "GTAV",
                      "Native renderer: threads that finish the frame's draws (constants, vertex data, binds, the "
                      "Vulkan calls) behind the render thread, which only prepares them (targets, textures, "
                      "pipelines). 0: the render thread does both. Live");
@@ -4492,23 +4501,31 @@ struct Backend::Impl {
     }
     const uint32_t max_aniso = uint32_t(std::max(1, REXCVAR_GET(gtav_native_max_anisotropy)));
     s.maxAnisotropy = aniso >= 2 ? 1u << (aniso - 1) : 1;
-    if (REXCVAR_GET(gtav_native_force_anisotropy) && max_aniso >= 2 && !base_map &&
-        s.minFilter == RenderFilter::LINEAR && s.magFilter == RenderFilter::LINEAR &&
-        s.mipmapMode == RenderMipmapMode::LINEAR &&
-        (s.addressU == RenderTextureAddressMode::WRAP || s.addressV == RenderTextureAddressMode::WRAP)) {
-      s.maxAnisotropy = std::max(s.maxAnisotropy, max_aniso);
-    }
-    s.maxAnisotropy = std::min<uint32_t>(s.maxAnisotropy, max_aniso);
-    s.anisotropyEnabled = s.maxAnisotropy >= 2;
+    const bool world_repeat_linear = !base_map && s.minFilter == RenderFilter::LINEAR &&
+                                     s.magFilter == RenderFilter::LINEAR &&
+                                     (s.addressU == RenderTextureAddressMode::WRAP ||
+                                      s.addressV == RenderTextureAddressMode::WRAP);
     s.minLOD = float((words[4] >> 2) & 15);
     s.maxLOD = base_map ? s.minLOD + 0.25f : float((words[4] >> 6) & 15);
     if (s.maxLOD < s.minLOD) s.maxLOD = s.minLOD;
+    if (REXCVAR_GET(gtav_native_force_anisotropy) && world_repeat_linear && s.maxLOD > s.minLOD) {
+      // Safe trilinear upgrade: eliminates abrupt NEAREST mip-level popping bands while moving.
+      // Strictly excludes base_map and NEAREST mag/min point-sampled tint palettes (64x16 s18).
+      s.mipmapMode = RenderMipmapMode::LINEAR;
+      if (max_aniso >= 2) s.maxAnisotropy = std::max(s.maxAnisotropy, max_aniso);
+    }
+    s.maxAnisotropy = std::min<uint32_t>(s.maxAnisotropy, max_aniso);
+    s.anisotropyEnabled = s.maxAnisotropy >= 2;
     // --gtav_native_texture_min_lod: skip the largest mip levels of mipmapped textures (Metal has no
     // sampler LOD bias, MoltenVK ignores mipLodBias; a min LOD clamp works). Each level quarters the
     // bytes a fetch reads: the prologue's snow terrain (73 fetches a pixel) is bandwidth bound on phones.
     if (const int32_t skip = REXCVAR_GET(gtav_native_texture_min_lod); skip > 0 && !base_map && s.maxLOD > s.minLOD)
       s.minLOD = std::min(s.minLOD + float(skip), s.maxLOD);
     s.mipLODBias = float(int32_t(words[4] << 10) >> 22) / 32.0f;
+    if (REXCVAR_GET(gtav_native_clamp_lod_bias) && world_repeat_linear && s.mipLODBias < 0.0f) {
+      // Negative LOD bias pulls sharper mipmaps than pixel footprint -> shimmering/crawling in motion.
+      s.mipLODBias = 0.0f;
+    }
     if (REXCVAR_GET(gtav_native_point_float32)) {
       switch (words[1] & 0x3F) {
         case 22:  // k_24_8
@@ -8617,8 +8634,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     ResolvedTexture* r = s.LatestResolved(FetchBaseAddress(w) & 0x1FFFFFFF, false, (w[2] & 0x1FFF) + 1,
                                           ((w[2] >> 13) & 0x1FFF) + 1);
     if (f.index % 150 == 0 && r)
-      REXLOG_INFO("[native] present {:08X}: {}x{} format {} descriptor {}", FetchBaseAddress(w), r->width,
-                  r->height, uint32_t(r->format), r->descriptor);
+      REXLOG_INFO("[native] present {:08X}: {}x{} (rendered {}x{} at {:.2f}x) format {} descriptor {}",
+                  FetchBaseAddress(w), r->width, r->height, Impl::Sz(r->width, r->scale), Impl::Sz(r->height, r->scale),
+                  r->scale, uint32_t(r->format), r->descriptor);
     if (!r) break;
     s.Transition(list, r->texture.get(), RenderTextureLayout::SHADER_READ);
     if (s.dumping) {

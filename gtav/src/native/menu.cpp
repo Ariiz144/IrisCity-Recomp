@@ -87,6 +87,7 @@ constexpr const char* kSettings[] = {
     "gtav_native_fsr",
     "gtav_native_max_anisotropy",
     "gtav_native_force_anisotropy",
+    "gtav_native_clamp_lod_bias",
     "gtav_native_texture_sample_frames",
     "gtav_native_cube_every",
 #if !GTAV_MENU_PHONE
@@ -483,7 +484,9 @@ void Build(uint32_t fps, double frame_ms) {
         ImGui::SetTooltip("Caps maximum anisotropic filtering on textures (live).");
     }
     check("Force anisotropic filtering on roads/walls", "gtav_native_force_anisotropy",
-          "Boosts mipmapped repeating color textures up to the AF cap above (crisper oblique surfaces).");
+          "Boosts mipmapped repeating color textures up to the AF cap above and upgrades NEAREST mipmaps to trilinear.");
+    check("Clamp negative LOD bias (anti-shimmer)", "gtav_native_clamp_lod_bias",
+          "Clamps negative Xbox 360 sampler mipLODBias to >= 0.0 to reduce moving road/curb/fence shimmer (live).");
   };
 #endif
   auto pacing = [&] {
