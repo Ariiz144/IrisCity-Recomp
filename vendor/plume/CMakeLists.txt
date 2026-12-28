@@ -74,7 +74,7 @@ if(APPLE)
         plume_apple.mm
         plume_apple.h
     )
-elseif(WIN32)
+elseif(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contrib/D3D12MemoryAllocator/src/D3D12MemAlloc.cpp")
     list(APPEND PLUME_SOURCES
         plume_d3d12.cpp
         plume_d3d12.h
@@ -86,12 +86,21 @@ endif()
 add_library(plume STATIC ${PLUME_SOURCES})
 
 # Include directories
-target_include_directories(plume PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/contrib/volk
-    ${CMAKE_CURRENT_SOURCE_DIR}/contrib/Vulkan-Headers/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/contrib/VulkanMemoryAllocator/include
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contrib/volk")
+    target_include_directories(plume PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/contrib/volk
+        ${CMAKE_CURRENT_SOURCE_DIR}/contrib/Vulkan-Headers/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/contrib/VulkanMemoryAllocator/include
+    )
+else()
+    target_include_directories(plume PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        "C:/IRIS DEPS/volk"
+        "C:/IRIS DEPS/rexglue-sdk/thirdparty/vulkan-headers/include"
+        "C:/IRIS DEPS/rexglue-sdk/thirdparty/vulkan-memory-allocator/include"
+    )
+endif()
 
 if(WIN32)
     target_include_directories(plume PUBLIC
