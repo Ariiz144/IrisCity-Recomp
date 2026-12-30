@@ -150,7 +150,12 @@ REXCVAR_DEFINE_BOOL(gtav_native_slot_memo, true, "GTAV",
                     "Native renderer: reuse texture-slot descriptors within a frame (slot and fetch-block memos)");
 REXCVAR_DEFINE_BOOL(gtav_native_const_reuse, true, "GTAV",
                     "Native renderer: reuse the previous draw's shared constant block and skip unchanged push constants");
-REXCVAR_DEFINE_INT32(gtav_native_record_workers, 0, "GTAV",
+#if (defined(__linux__) || defined(_WIN32)) && !defined(__ANDROID__)
+#define GTAV_RECORD_WORKERS_DEFAULT 2
+#else
+#define GTAV_RECORD_WORKERS_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_record_workers, GTAV_RECORD_WORKERS_DEFAULT, "GTAV",
                      "Native renderer: threads that finish the frame's draws (constants, vertex data, binds, the "
                      "Vulkan calls) behind the render thread, which only prepares them (targets, textures, "
                      "pipelines). 0: the render thread does both. Live");
@@ -181,7 +186,7 @@ REXCVAR_DEFINE_INT32(gtav_native_dump_rt_count, 150, "GTAV",
 // area's first props, ~150 ms each on an iPhone 17): waiting 40 ms for them only dropped a frame.
 #define GTAV_PIPELINE_WAIT_DEFAULT 8.0
 #else
-#define GTAV_PIPELINE_WAIT_DEFAULT 40.0
+#define GTAV_PIPELINE_WAIT_DEFAULT 0.0
 #endif
 REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, "GTAV",
                       "Background pipeline compiles: a frame waits up to this long in total for its draws' "
@@ -189,7 +194,7 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, 
 // Live experiments for the clear-sky slabs (settable while running through logs/menu_set).
 REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
                     "Depth-only draws keep the bound pass's colour attachments with writes off (fewer passes)");
-REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, false, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, true, "GTAV",
                     "Draws into some of the bound pass's attachments (fewer colour targets, or no depth) keep the "
                     "pass and leave the others unwritten, instead of starting a pass with the smaller set (live)");
 REXCVAR_DEFINE_INT32(gtav_native_cube_every, 1, "GTAV",
@@ -3076,7 +3081,7 @@ struct Backend::Impl {
         }
       }
     }
-    if (frame % 60) return;
+    if (frame % 60 && !tex_evicting) return;
     uint64_t budget = uint64_t(std::max(64, REXCVAR_GET(gtav_native_texture_budget_mb))) << 20;
     if (low_memory) budget /= 2;
     uint64_t total = texture_bytes_total;
@@ -3093,27 +3098,65 @@ struct Backend::Impl {
                   buffer_slabs.arenas.size(), upload_chunks, (upload_chunks * kUploadChunk) >> 20, targets.size(),
                   target_bytes >> 20);
     }
-    if (total <= budget) return;
-    std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
-    for (const auto& [key, t] : textures)
-      if (frame - t.used_frame >= min_idle && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
-    uint64_t released = 0, freed_bytes = 0;
-    for (const auto& [used, key] : idle) {
-      if (total - freed_bytes <= budget * 4 / 5) break;
-      auto it = textures.find(key);
-      CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
-      if (t.texture) freed_bytes += t.bytes;
-      RetireCachedTexture(t);
-      textures.erase(it);
-      released++;
+    if (frame % 60 == 0 && total > budget) tex_evicting = true;
+    if (tex_evicting) {
+      const uint64_t target = budget * 4 / 5;
+      if (total <= target || textures.empty()) {
+        if (tex_evict_released && (budget_logs++ < 20 || budget_logs % 100 == 0))
+          REXLOG_INFO("[native] texture budget: released {} textures ({:.0f} MB, amortized), {} cached ({:.0f} MB)",
+                      tex_evict_released, tex_evict_freed / 1048576.0, textures.size(), total / 1048576.0);
+        tex_evicting = false;
+        tex_evict_released = 0;
+        tex_evict_freed = 0;
+        tex_evict_scanned = 0;
+      } else {
+        const size_t bc = textures.bucket_count();
+        constexpr size_t kMaxBuckets = 1024;
+        constexpr size_t kMaxErase = 64;
+        size_t walked = 0, erased = 0;
+        std::vector<uint64_t> drop;
+        while (bc && walked < kMaxBuckets && erased < kMaxErase && total > target) {
+          if (tex_evict_bucket >= bc) tex_evict_bucket = 0;
+          drop.clear();
+          for (auto it = textures.begin(tex_evict_bucket), end = textures.end(tex_evict_bucket); it != end; ++it) {
+            if (frame - it->second.used_frame >= min_idle && (it->second.texture || it->second.failed))
+              drop.push_back(it->first);
+          }
+          for (uint64_t key : drop) {
+            auto it = textures.find(key);
+            if (it == textures.end()) continue;
+            if (total <= target) break;
+            CachedTexture& t = it->second;
+            if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
+            if (t.texture) {
+              tex_evict_freed += t.bytes;
+              total -= std::min(total, t.bytes);
+            }
+            RetireCachedTexture(t);
+            textures.erase(it);
+            erased++;
+            tex_evict_released++;
+            textures_evicted++;
+            if (erased >= kMaxErase) break;
+          }
+          tex_evict_bucket++;
+          walked++;
+          tex_evict_scanned++;
+          if (tex_evict_scanned >= bc) {
+            if (tex_evict_released) texture_memo.fill({});
+            if (tex_evict_released && (budget_logs++ < 20 || budget_logs % 100 == 0))
+              REXLOG_INFO("[native] texture budget: released {} textures ({:.0f} MB, amortized pass), {} cached ({:.0f} MB)",
+                          tex_evict_released, tex_evict_freed / 1048576.0, textures.size(), total / 1048576.0);
+            tex_evicting = false;
+            tex_evict_released = 0;
+            tex_evict_freed = 0;
+            tex_evict_scanned = 0;
+            break;
+          }
+        }
+        if (erased) texture_memo.fill({});
+      }
     }
-    if (released) texture_memo.fill({});
-    textures_evicted += released;
-    if (budget_logs++ < 20 || budget_logs % 100 == 0)
-      REXLOG_INFO("[native] texture budget: released {} textures ({:.0f} MB), {} cached ({:.0f} MB)", released,
-                  freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0;
   uint32_t descriptor_eviction_batches = 0;
@@ -3121,6 +3164,9 @@ struct Backend::Impl {
   uint64_t buf_evict_freed = 0;
   bool buf_evicting = false;
   std::vector<uint64_t> buf_evict_keys;
+  size_t tex_evict_bucket = 0, tex_evict_released = 0, tex_evict_scanned = 0;
+  uint64_t tex_evict_freed = 0;
+  bool tex_evicting = false;
 
   void RetireCachedTexture(CachedTexture& texture) {
     if (texture.view) dead_views.push_back(std::move(texture.view));

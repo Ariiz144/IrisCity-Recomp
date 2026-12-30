@@ -80,7 +80,7 @@ uint64_t UpdateGuestClock() {
     uint64_t host_tick_delta =
         host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
     last_host_tick_count_ = host_tick_count;
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(_WIN32)
     __uint128_t num =
         static_cast<__uint128_t>(host_tick_delta) * guest_tick_ratio_.first + guest_tick_rem_;
     uint64_t guest_tick_delta = static_cast<uint64_t>(num / guest_tick_ratio_.second);

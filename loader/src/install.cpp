@@ -2120,7 +2120,7 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
                arg(L"user_data_root", data / L"user"), arg(L"update_data_root", data / L"update"),
                arg(L"log_file", data / L"logs" / L"gtav.log"),
                arg(L"gtav_native_spirv_dir", data / L"spirv"), L"--gpu_plugin=xenos",
-               L"--headless=true", L"--log_level=info", L"--log_max_file_size_mb=256",
+               L"--headless=true", L"--window_presenter=false", L"--log_level=info", L"--log_max_file_size_mb=256",
                L"--log_max_files=2",
                // Keyboard and mouse everywhere (GTA V PC layout, remappable in the settings menu).
                L"--mnk_mode=true", L"--mnk_mouse=true",
@@ -2134,7 +2134,8 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
                L"--fullscreen=false",
 #endif
                L"--gtav_native=on", L"--gtav_fps_limit=0", L"--gpu_skip_rendering=true",
-               L"--gpu_skip_rendering_lag_ms=4", L"--vsync=false", L"--gtav_native_vsync=false"};
+               L"--gpu_skip_rendering_lag_ms=4", L"--vsync=false", L"--gtav_native_vsync=false",
+               L"--gtav_native_pipeline_wait_ms=0"};
   args.insert(args.end(), extra.begin(), extra.end());
 #ifdef __APPLE__
   // The launcher app quits; the game runs on in its own session, its output in data/logs.
