@@ -520,6 +520,8 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
         if (pointFilter)
         {
             hoistedTex2DDimsSlots.insert(slotName);
+            if (denorm)
+                hoistedTex2DInvSlots.insert(slotName);
             print("2DPointInv({0}_Tex2D, {0}_Tex2DDims, ", constNamePtr);
         }
         else if (explicitLod)

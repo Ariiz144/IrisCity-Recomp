@@ -28,6 +28,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <timeapi.h>
+#include <immintrin.h>
+#else
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #endif
 
 REXCVAR_DEFINE_INT32(gtav_fps_limit, 0, "GTAV",
@@ -45,9 +50,9 @@ REXCVAR_DEFINE_INT32(gtav_vehicle_fps, 72, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_vehicle_fps_low, 48, "GTAV",
                      "Vehicles: the steady rate used while the game cannot hold gtav_vehicle_fps (never the "
                      "~60 fps band where the handling runs ~50% fast)");
-REXCVAR_DEFINE_INT32(gtav_fps_catchup, 1, "GTAV",
+REXCVAR_DEFINE_INT32(gtav_fps_catchup, 0, "GTAV",
                      "Frame-rate limit: frames the game may run early to get back on schedule after a long one "
-                     "(keeps the display's queued frame; 0: none)");
+                     "(0: RTSS/MangoHud-style flat pacing with no catchup burst)");
 REXCVAR_DEFINE_BOOL(gtav_audio_unsync, true, "GTAV",
                     "Above 30 fps: stop the audio update waiting for the next 16 ms audio frame "
                     "(otherwise the game cannot exceed 62.5 fps)");
@@ -317,6 +322,46 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
   }
 }
 
+// RTSS / MangoHud-style hybrid frame pacer: coarse high-res sleep leaving ~1.8 ms headroom,
+// then a tight CPU spin-wait to hit the target deadline within ~0.02 ms without OS wake jitter.
+void WaitUntilPrecise(std::chrono::steady_clock::time_point target) {
+  using clock = std::chrono::steady_clock;
+  constexpr auto kSpinLead = std::chrono::microseconds(1800);
+#ifdef _WIN32
+  thread_local HANDLE hi_res_timer = CreateWaitableTimerExW(
+      nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+  for (;;) {
+    const auto now = clock::now();
+    if (now >= target) break;
+    const auto rem = target - now;
+    if (rem > kSpinLead) {
+      const auto sleep_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(rem - kSpinLead).count();
+#ifdef _WIN32
+      if (hi_res_timer) {
+        LARGE_INTEGER due{};
+        // Negative = relative interval in 100 ns units.
+        due.QuadPart = -(sleep_ns / 100);
+        if (due.QuadPart < 0 && SetWaitableTimer(hi_res_timer, &due, 0, nullptr, nullptr, FALSE)) {
+          WaitForSingleObject(hi_res_timer, INFINITE);
+          continue;
+        }
+      }
+#endif
+      std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+    } else {
+#if defined(__x86_64__) || defined(_M_X64)
+      _mm_pause();
+#elif defined(_WIN32)
+      YieldProcessor();
+#else
+      std::this_thread::yield();
+#endif
+    }
+  }
+}
+
 }  // namespace
 
 namespace gtav { void RadarZoomFrame(uint8_t* base); }  // radar_zoom_fix.cpp
@@ -349,22 +394,28 @@ REX_HOOK_RAW(sub_827B5878) {
       default: break;
     }
   }
-  if (limit == 30) {
-    Store32(base, kFrameIntervalVblanks, 2);  // the 360's value (also after a switch from another limit)
-    __imp__sub_827B5878(ctx, base);
-    return;
-  }
+  // Always bypass the game's own imprecise vblank waiter when using our precision limiter (even
+  // at 30 fps) so frame pacing matches RTSS / MangoHud without needing an external hook overlay.
   Store32(base, kFrameIntervalVblanks, 0);
-  if (REXCVAR_GET(gtav_audio_unsync)) base[kAudioSyncTimedOut] = 1;
+  if (limit != 30 && REXCVAR_GET(gtav_audio_unsync)) base[kAudioSyncTimedOut] = 1;
   __imp__sub_827B5878(ctx, base);
   if (limit <= 0) return;
   using clock = std::chrono::steady_clock;
-  static clock::time_point next = clock::now();
-  auto period = std::chrono::nanoseconds(1000000000 / limit);
-  auto now = clock::now();
-  if (next > now) std::this_thread::sleep_until(next);
+  static clock::time_point next{};
+  static int32_t last_limit = 0;
+  const auto period = std::chrono::duration_cast<clock::duration>(
+      std::chrono::duration<double>(1.0 / double(limit)));
+  const auto now = clock::now();
+  if (limit != last_limit || next.time_since_epoch().count() == 0) {
+    last_limit = limit;
+    next = now + period;
+    return;
+  }
+  if (next > now) WaitUntilPrecise(next);
+  const auto done = clock::now();
   const auto behind = std::max(0, REXCVAR_GET(gtav_fps_catchup)) * period;
-  next = std::max(next + period, clock::now() - behind);
+  // Reset cleanly on overrun when catchup == 0 (no alternating short/long burst frames).
+  next = (behind.count() > 0) ? std::max(next + period, done - behind) : (done >= next + period ? done + period : next + period);
 }
 
 REX_EXTERN(__imp__sub_8352BEC8);

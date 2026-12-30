@@ -39,6 +39,7 @@ FILES = [
     (BUILD / "tools" / "dxcompiler.dll", "tools/dxcompiler.dll"),
     # Game DLL build inputs: our freestanding header and CRT, the hook list, import lists.
     (REPO / "gtav" / "fs" / "gtav_pch.h", "tools/game_dll/fs/gtav_pch.h"),
+    (REPO / "gtav" / "fs" / "gprlr_inline.h", "tools/game_dll/fs/gprlr_inline.h"),
     (REPO / "gtav" / "fs" / "layout_check.h", "tools/game_dll/fs/layout_check.h"),
     (REPO / "gtav" / "fs" / "game_dll.cpp", "tools/game_dll/fs/game_dll.cpp"),
     (REPO / "gtav" / "fs" / "fs_crt.cpp", "tools/game_dll/fs/fs_crt.cpp"),
